@@ -7,7 +7,7 @@ import { FlatList, Image, Pressable, RefreshControl, StyleSheet, Text, View } fr
 import { FollowButton, FollowingScreen } from './account-screens.tsx'
 import { useRefresh } from './hooks.ts'
 import { HomeScope, useHomeTap } from './home-tap.ts'
-import { Avatar, Button, CastCard, ErrorState, ListFooter, Loading, Message, nameOf, useStoredImage } from './slots.tsx'
+import { Avatar, Button, CastCard, ErrorState, ListFooter, Loading, Message, nameOf, useNeedsSignIn, useStoredImage } from './slots.tsx'
 import { HIT, HUES, space, type, useColors } from './theme.ts'
 
 // The M1 screens: channels, a channel's feed, a thread, a profile; with M1.5's sign-in, home
@@ -143,6 +143,8 @@ const ChannelsScreen = () => {
   const channels = useChannels()
   const followed = useFollowedChannels()
   const signedIn = useAccount().kind === 'signedIn'
+  // Signed out on a private deployment, the sign-in prompt fills the screen on its own.
+  const locked = useNeedsSignIn(channels.status === 'error' ? channels.error : null)
   // Pulling to refresh also picks up channels followed on Farcaster since the import.
   const refresh = () => {
     if (signedIn) void followed.reimport()
@@ -156,7 +158,8 @@ const ChannelsScreen = () => {
       data={channels.items}
       keyExtractor={ch => ch.key}
       renderItem={({ item }) => <ChannelRow channel={item} />}
-      ListHeaderComponent={<View>{signedIn && <YourChannels />}<SectionLabel>Popular channels</SectionLabel></View>}
+      ListHeaderComponent={locked ? undefined : <View>{signedIn && <YourChannels />}<SectionLabel>Popular channels</SectionLabel></View>}
+      contentContainerStyle={locked ? { flexGrow: 1 } : undefined}
       ListEmptyComponent={channels.status === 'loading' ? <Loading />
         : channels.status === 'error' ? <ErrorState error={channels.error} retry={channels.refresh} /> : <Message>No channels yet.</Message>}
       ListFooterComponent={<ListFooter list={channels as ListState<unknown>} horizonText="" />}

@@ -487,13 +487,36 @@ export const describeError = (e: unknown): string => toWarpError(e).message
 /** Retrying can't fix these: the thing isn't there, the input is wrong, or the app is out of date. */
 const permanent = (e: unknown) => ['notFound', 'invalid', 'update'].includes(toWarpError(e).kind)
 
+/** Whether `error` is a private deployment asking someone signed out to sign in, which no retry fixes. */
+export const useNeedsSignIn = (error: unknown): boolean => {
+  const account = useAccount()
+  return error != null && toWarpError(error).kind === 'unauthorized' && account.kind !== 'signedIn' && account.kind !== 'loading'
+}
+
 /** An error, with a retry only when retrying could help. */
-export const ErrorState = ({ error, retry }: { error: WarpError | null | undefined; retry?: (() => Promise<unknown> | void) | undefined }) => (
-  <View style={styles.state}>
-    <Message tone="danger">{describeError(error)}</Message>
-    {retry && !permanent(error) && <Button label="Try again" onPress={() => void Promise.resolve(retry()).catch(() => {})} />}
-  </View>
-)
+export const ErrorState = ({ error, retry }: { error: WarpError | null | undefined; retry?: (() => Promise<unknown> | void) | undefined }) => {
+  const c = useColors()
+  const router = useRouter()
+  if (useNeedsSignIn(error)) {
+    return (
+      <View style={[styles.state, styles.signIn]}>
+        <Text style={[type.title, styles.centered, { color: c.text }]} accessibilityRole="header">This deployment is private</Text>
+        <Text style={[type.body, styles.centered, { color: c.muted }]}>Sign in to read it.</Text>
+        <View style={[styles.center, { marginTop: space.sm }]}>
+          <Button label="Sign in" tone="primary" onPress={() => router.push(routes.signIn())} />
+        </View>
+      </View>
+    )
+  }
+  return (
+    <View style={styles.state}>
+      <Message tone="danger">{describeError(error)}</Message>
+      {retry && !permanent(error) && (
+        <View style={styles.center}><Button label="Try again" onPress={() => void Promise.resolve(retry()).catch(() => {})} /></View>
+      )}
+    </View>
+  )
+}
 
 export const Loading = () => {
   const c = useColors()
@@ -532,6 +555,11 @@ const styles = StyleSheet.create({
   confirm: { flexDirection: 'row', alignItems: 'center', gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, padding: space.sm, marginBottom: space.sm },
   message: { textAlign: 'center', padding: space.xl },
   state: { alignItems: 'center', justifyContent: 'center', padding: space.xl, gap: space.md },
+  // Fills what's left of a list or screen, so the prompt sits in the middle of it.
+  signIn: { flexGrow: 1, gap: space.xs },
+  centered: { textAlign: 'center' },
+  // Buttons hug the start of a column; this one stands in the middle.
+  center: { alignSelf: 'center' },
   button: { minHeight: HIT, borderWidth: 1, borderRadius: radius.full, paddingHorizontal: space.xl, alignItems: 'center', justifyContent: 'center', alignSelf: 'flex-start' },
   buttonSmall: { minHeight: 32, paddingHorizontal: space.md },
 })
