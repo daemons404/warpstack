@@ -1,7 +1,9 @@
 import UIKit
 
-// The vault's native sheet (sealed core): it says what will be signed, from native state, and
-// takes the recovery phrase where JavaScript can't see it.
+// The vault's native sheet (sealed core): it says what will be signed, in words Rust writes
+// from the operation it signs, and, when the phone doesn't hold the phrase yet, takes the
+// recovery phrase where JavaScript can't see it. With the phrase held, the sheet only shows
+// what will be signed, and approving asks for Face ID or Touch ID.
 //
 // The phrase is typed a word at a time, into a numbered box per word, so one mistyped word can
 // be found and fixed on its own. The words never live in Swift:
@@ -119,7 +121,9 @@ final class VaultSheet: UIViewController {
   private let heading: String
   private let message: String
   private let actionTitle: String
-  private let phrase: PhraseBuffer
+  private let note: String
+  /// Nil when the phrase is held: the sheet then only confirms.
+  private let phrase: PhraseBuffer?
   private var completion: ((Bool) -> Void)?
 
   private let boxes = (0..<24).map { WordBox(index: $0) }
@@ -130,10 +134,11 @@ final class VaultSheet: UIViewController {
   private let approve = UIButton(type: .system)
   private let scroll = UIScrollView()
 
-  init(heading: String, message: String, actionTitle: String, phrase: PhraseBuffer, completion: @escaping (Bool) -> Void) {
+  init(heading: String, message: String, actionTitle: String, note: String, phrase: PhraseBuffer?, completion: @escaping (Bool) -> Void) {
     self.heading = heading
     self.message = message
     self.actionTitle = actionTitle
+    self.note = note
     self.phrase = phrase
     self.completion = completion
     super.init(nibName: nil, bundle: nil)
@@ -142,7 +147,7 @@ final class VaultSheet: UIViewController {
 
   required init?(coder: NSCoder) { fatalError("not used") }
 
-  private var count: Int { Int(phrase.length()) }
+  private var count: Int { Int(phrase?.length() ?? 0) }
 
   override func viewDidLoad() {
     super.viewDidLoad()
@@ -187,21 +192,22 @@ final class VaultSheet: UIViewController {
     status.numberOfLines = 0
 
     let privacy = UILabel()
-    privacy.text = "Your phrase stays on this phone and is forgotten as soon as this is signed."
+    privacy.text = note
     privacy.font = .preferredFont(forTextStyle: .footnote)
     privacy.textColor = .secondaryLabel
     privacy.numberOfLines = 0
 
     approve.setTitle(actionTitle, for: .normal)
     approve.titleLabel?.font = .preferredFont(forTextStyle: .headline)
-    approve.isEnabled = false
+    approve.isEnabled = phrase == nil
     approve.addTarget(self, action: #selector(submit), for: .touchUpInside)
 
     let cancel = UIButton(type: .system)
     cancel.setTitle("Cancel", for: .normal)
     cancel.addTarget(self, action: #selector(dismissCancelled), for: .touchUpInside)
 
-    let stack = UIStackView(arrangedSubviews: [title, body, controls, grid, status, privacy, approve, cancel])
+    let views: [UIView] = phrase == nil ? [title, body, privacy, approve, cancel] : [title, body, controls, grid, status, privacy, approve, cancel]
+    let stack = UIStackView(arrangedSubviews: views)
     stack.axis = .vertical
     stack.spacing = 16
     stack.setCustomSpacing(8, after: grid)
@@ -225,12 +231,12 @@ final class VaultSheet: UIViewController {
     // Center and a notification banner all resign active too, and wiping on those emptied the
     // boxes right after a paste.
     NotificationCenter.default.addObserver(self, selector: #selector(enteredBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
-    applyLength()
+    if phrase != nil { applyLength() }
   }
 
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
-    focus(0)
+    if phrase != nil { focus(0) }
   }
 
   /// Closed some other way than its buttons (the app dismissed everything presented, say):
@@ -240,15 +246,16 @@ final class VaultSheet: UIViewController {
     guard let done = completion else { return }
     completion = nil
     NotificationCenter.default.removeObserver(self, name: UIApplication.didEnterBackgroundNotification, object: nil)
-    phrase.clear()
+    phrase?.clear()
     done(false)
   }
 
   // MARK: Typing, from the boxes
 
-  func length(of index: Int) -> Int { Int(phrase.wordLength(index: UInt32(index))) }
+  func length(of index: Int) -> Int { Int(phrase?.wordLength(index: UInt32(index)) ?? 0) }
 
   func typed(_ text: String, into index: Int) {
+    guard let phrase else { return }
     if text == "\n" {
       if index == count - 1 {
         if approve.isEnabled { submit() }
@@ -264,6 +271,7 @@ final class VaultSheet: UIViewController {
   }
 
   func backspace(at index: Int) {
+    guard let phrase else { return }
     if !phrase.backspace(index: UInt32(index)) { focus(index - 1) }
     refresh()
   }
@@ -281,7 +289,7 @@ final class VaultSheet: UIViewController {
   /// The pasteboard's phrase into the buffer from the focused box, then the pasteboard is
   /// emptied. Its string is the one copy Swift can't wipe.
   @objc private func pastePhrase() {
-    guard let text = UIPasteboard.general.string else { return }
+    guard let phrase, let text = UIPasteboard.general.string else { return }
     UIPasteboard.general.items = []
     var bytes = Data(text.utf8)
     defer { bytes.resetBytes(in: 0..<bytes.count) }
@@ -295,6 +303,7 @@ final class VaultSheet: UIViewController {
 
   /// A box is wrong as soon as no word starts that way, and once it's left if it isn't a word.
   func refresh() {
+    guard let phrase else { return }
     var wrong: [Int] = []
     for i in 0..<count {
       let s = phrase.wordStatus(index: UInt32(i))
@@ -321,6 +330,7 @@ final class VaultSheet: UIViewController {
   }
 
   @objc private func lengthChanged() {
+    guard let phrase else { return }
     _ = phrase.setLength(length: Self.lengths[lengthPicker.selectedSegmentIndex])
     applyLength()
   }
@@ -340,7 +350,7 @@ final class VaultSheet: UIViewController {
   /// Leaving the app wipes every word, so the phrase never waits in the background. Only
   /// while the sheet is open: once approved, signing owns the buffer and wipes it when done.
   @objc private func enteredBackground() {
-    guard completion != nil else { return }
+    guard completion != nil, let phrase else { return }
     phrase.clear()
     refresh()
   }
@@ -350,7 +360,7 @@ final class VaultSheet: UIViewController {
   }
 
   @objc private func dismissCancelled() {
-    phrase.clear()
+    phrase?.clear()
     finish(false)
   }
 

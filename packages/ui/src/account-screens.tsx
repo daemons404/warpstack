@@ -83,7 +83,7 @@ const DeviceApproval = ({ label, what, onApprove }: { label: string; what: strin
   const [error, setError] = useState<string | null>(null)
   return (
     <View style={{ gap: space.md }}>
-      <Body>The vault opens a secure screen, separate from the rest of this app, that shows what it will sign: {what}. Type your recovery phrase there. It stays on this phone and is forgotten right after signing.</Body>
+      <Body>The vault opens a secure screen, separate from the rest of this app, that shows what it will sign: {what}. The first time, type your recovery phrase there. The vault keeps it on this phone behind Face ID or Touch ID until you sign out, and asks for Face ID after that.</Body>
       {error && <Body tone="danger">{error}</Body>}
       <Button label={busy ? 'Working…' : label} tone="primary" block disabled={busy} onPress={async () => {
         setBusy(true)
@@ -137,7 +137,7 @@ export const SignInScreen = () => {
     return (
       <Page>
         <Section title={`Sign in as FID ${account.fid}`}>
-          <DeviceApproval label="Approve with recovery phrase" what={`a key for this phone, ${account.fingerprint}, that can post, react, follow and edit your profile`} onApprove={async () => {
+          <DeviceApproval label="Approve in the vault" what={`a key for this phone, ${account.fingerprint}, that can post, react, follow and edit your profile`} onApprove={async () => {
             const r = await account.controller.approveSignIn()
             return r.ok ? null : r.error
           }} />
@@ -192,7 +192,7 @@ export const SignInScreen = () => {
 
 /**
  * Shown while this phone's key is within a few days of expiring (it slides forward with each
- * post or like). Renewing makes a fresh key and approves it with the recovery phrase, as at
+ * post or like). Renewing makes a fresh key and approves it in the vault, as at
  * sign-in; until then everything keeps working.
  */
 export const RenewKeyBanner = () => {
@@ -207,7 +207,7 @@ export const RenewKeyBanner = () => {
     <View style={[styles.renew, { backgroundColor: c.field, borderColor: c.border }]}>
       <Body>This phone's sign-in key expires {when}. Renew it to keep posting.</Body>
       {error && <Body tone="danger">{error}</Body>}
-      <Button label={busy ? 'Renewing…' : 'Renew with recovery phrase'} tone="primary" small disabled={busy} onPress={async () => {
+      <Button label={busy ? 'Renewing…' : 'Renew key'} tone="primary" small disabled={busy} onPress={async () => {
         setBusy(true)
         setError(null)
         const r = await account.controller.renew()
@@ -569,7 +569,7 @@ export const SettingsScreen = () => {
       <RenewKeyBanner />
       <Section title="Account">
         <Body>Signed in as <Link href={routes.profile(account.fid)} style={{ color: c.accent, fontWeight: '600' }}>FID {account.fid}</Link> with this phone's key {account.fingerprint}.</Body>
-        <Body tone="muted">Your recovery phrase is typed only into the vault's secure screen, used for one signature and not kept. If you lose this phone, sign in on another and revoke its key below; the key can post as you but can't move your account.</Body>
+        <Body tone="muted">Your recovery phrase is typed only into the vault's secure screen. The vault keeps it on this phone behind Face ID or Touch ID, and deletes it when you sign out. If you lose this phone, sign in on another and revoke its key below; the key can post as you but can't move your account.</Body>
       </Section>
       <Section title="Profile"><ProfileEditor fid={account.fid} /></Section>
       <Section title="Keys">
@@ -577,7 +577,7 @@ export const SettingsScreen = () => {
         {revoking ? (
           <View style={{ gap: space.md }}>
             <Body>Revoke key {revoking.fingerprint}</Body>
-            <DeviceApproval label="Revoke with recovery phrase" what={`the removal of key ${revoking.fingerprint}`} onApprove={async () => {
+            <DeviceApproval label="Revoke in the vault" what={`the removal of key ${revoking.fingerprint}`} onApprove={async () => {
               const r = await account.controller.approveRevoke(revoking)
               if (!r.ok) return r.error
               revoked()

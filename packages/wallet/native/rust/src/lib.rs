@@ -1,13 +1,15 @@
 //! Warpstack's native vault core (sealed). The Swift layer calls these functions through
 //! uniffi; JavaScript never does. Inputs are typed fields and byte buffers, outputs are
-//! signatures: no function takes a hash to sign or returns key material other than the app
-//! key's public key.
+//! signatures: no function takes a hash to sign. The only key material any function returns
+//! is the app key's public key, and once, at sign-in, the checked phrase for the platform
+//! layer to hold behind Face ID (`hold_phrase`).
 
 mod app_key;
 mod custody;
 mod gasless;
 mod message;
 mod phrase;
+mod sheet;
 
 use std::sync::Arc;
 
@@ -56,19 +58,61 @@ fn seed(v: &[u8]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     Ok(Zeroizing::new(array::<32>(v)?))
 }
 
+/// A typed phrase, checked, to keep behind Face ID: the phrase normalized (lowercase words,
+/// single spaces) and the index of its account that is the FID's custody address. The platform
+/// layer stores both and passes them back to `approve_custody`; it wipes its copy after use.
 #[derive(uniffi::Record)]
-pub struct KeyAddApproval {
-    pub custody_signature: Vec<u8>,
-    pub metadata: Vec<u8>,
-    pub scopes: Vec<u32>,
-    pub ttl: u32,
+pub struct HeldPhrase {
+    pub phrase: Vec<u8>,
     pub account_index: u32,
 }
 
-#[derive(uniffi::Record)]
-pub struct KeyRemoveApproval {
-    pub signature: Vec<u8>,
-    pub account_index: u32,
+/// What the vault is asked to sign: one gasless key operation, with every field the signature
+/// covers. The native sheet shows `describe(op)` and the vault signs the same `op`.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum CustodyOp {
+    /// This phone's own app key (`key`, its public key) for `fid`. `renewal` says it replaces
+    /// the key this phone already has; it changes the sheet's words, not what's signed.
+    AddAppKey {
+        fid: u64,
+        key: Vec<u8>,
+        custody: Vec<u8>,
+        nonce: u32,
+        deadline: u32,
+        renewal: bool,
+    },
+    /// The removal of another of `fid`'s keys.
+    RemoveKey {
+        fid: u64,
+        key: Vec<u8>,
+        custody: Vec<u8>,
+        nonce: u32,
+        deadline: u32,
+    },
+}
+
+/// The vault's signature for a `CustodyOp`.
+#[derive(Debug, uniffi::Enum)]
+pub enum CustodyApproval {
+    /// The custody signature and the `SignedKeyRequest` metadata for the app key's `KEY_ADD`,
+    /// with the scopes and TTL the vault fixed, which the `KEY_ADD` must carry.
+    KeyAdd {
+        custody_signature: Vec<u8>,
+        metadata: Vec<u8>,
+        scopes: Vec<u32>,
+        ttl: u32,
+    },
+    KeyRemove {
+        signature: Vec<u8>,
+    },
+}
+
+/// The native sheet's words for an operation: what it does, in plain words, from Rust.
+#[derive(Debug, uniffi::Record)]
+pub struct SheetText {
+    pub heading: String,
+    pub body: String,
+    pub action: String,
 }
 
 #[derive(uniffi::Record)]
@@ -85,65 +129,78 @@ pub enum SignPurpose {
     CustodyRemove { fid: u64 },
 }
 
-/// Signs the gasless `SignedKeyRequest` and `KeyAdd` for the app key `app_key` (its public
-/// key; the vault never sees the app key's seed). The Swift layer passes the public key it
-/// stored with the pending sign-in, so the vault adds only this phone's own key. `now` is
-/// Farcaster time from the native clock. The phrase is read from the sheet's buffer, so it
-/// never crosses back to the platform.
+impl CustodyOp {
+    fn request(&self) -> Result<custody::KeyRequest, VaultError> {
+        let (CustodyOp::AddAppKey {
+            fid,
+            key,
+            custody,
+            nonce,
+            deadline,
+            ..
+        }
+        | CustodyOp::RemoveKey {
+            fid,
+            key,
+            custody,
+            nonce,
+            deadline,
+        }) = self;
+        Ok(custody::KeyRequest {
+            fid: *fid,
+            key: array(key)?,
+            custody: address(custody)?,
+            nonce: *nonce,
+            deadline: *deadline,
+        })
+    }
+}
+
+/// Checks the phrase typed into the sheet and finds which of its accounts is `custody`, for the
+/// platform layer to hold. Nothing is signed. The phrase is read from the sheet's buffer.
 #[uniffi::export]
-pub fn approve_key_add(
-    phrase: Arc<PhraseBuffer>,
-    app_key: Vec<u8>,
-    fid: u64,
-    custody: Vec<u8>,
-    nonce: u32,
-    deadline: u32,
-    now: u32,
-) -> Result<KeyAddApproval, VaultError> {
-    let phrase = phrase.phrase();
-    let a = custody::approve_key_add(
-        &phrase,
-        fid,
-        &array(&app_key)?,
-        address(&custody)?,
-        nonce,
-        deadline,
-        now,
-    )?;
-    Ok(KeyAddApproval {
-        custody_signature: a.custody_signature.to_vec(),
-        metadata: a.metadata,
-        scopes: message::POSTING_TYPES.to_vec(),
-        ttl: custody::APP_KEY_TTL,
-        account_index: a.index,
+pub fn hold_phrase(phrase: Arc<PhraseBuffer>, custody: Vec<u8>) -> Result<HeldPhrase, VaultError> {
+    let typed = phrase.phrase();
+    let h = custody::hold(&typed, address(&custody)?)?;
+    Ok(HeldPhrase {
+        phrase: h.phrase.to_vec(),
+        account_index: h.index,
     })
 }
 
-/// Signs the gasless `KeyRemove` of `key` from `fid`.
+/// The sheet's words for `op`. Refuses an operation the vault wouldn't sign the shape of.
 #[uniffi::export]
-pub fn approve_key_remove(
-    phrase: Arc<PhraseBuffer>,
-    fid: u64,
-    key: Vec<u8>,
-    custody: Vec<u8>,
-    nonce: u32,
-    deadline: u32,
+pub fn describe(op: CustodyOp) -> Result<SheetText, VaultError> {
+    let r = op.request()?;
+    Ok(sheet::describe(&op, &r))
+}
+
+/// Signs `op` with the held phrase's account `account_index`, only if that account is still
+/// `op`'s custody address. `now` is Farcaster time from the native clock. The held phrase is
+/// wiped here once used; the caller wipes its own copy.
+#[uniffi::export]
+pub fn approve_custody(
+    held: Vec<u8>,
+    account_index: u32,
+    op: CustodyOp,
     now: u32,
-) -> Result<KeyRemoveApproval, VaultError> {
-    let phrase = phrase.phrase();
-    let (signature, index) = custody::approve_key_remove(
-        &phrase,
-        fid,
-        &array(&key)?,
-        address(&custody)?,
-        nonce,
-        deadline,
-        now,
-    )?;
-    Ok(KeyRemoveApproval {
-        signature: signature.to_vec(),
-        account_index: index,
-    })
+) -> Result<CustodyApproval, VaultError> {
+    let held = Zeroizing::new(held);
+    let r = op.request()?;
+    match op {
+        CustodyOp::AddAppKey { .. } => {
+            let a = custody::approve_key_add(&held, account_index, &r, now)?;
+            Ok(CustodyApproval::KeyAdd {
+                custody_signature: a.custody_signature.to_vec(),
+                metadata: a.metadata,
+                scopes: message::POSTING_TYPES.to_vec(),
+                ttl: custody::APP_KEY_TTL,
+            })
+        }
+        CustodyOp::RemoveKey { .. } => Ok(CustodyApproval::KeyRemove {
+            signature: custody::approve_key_remove(&held, account_index, &r, now)?.to_vec(),
+        }),
+    }
 }
 
 #[uniffi::export]

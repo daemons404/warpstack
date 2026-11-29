@@ -15,10 +15,13 @@ unmaintained = "all"
 ignore = [
   # crypto-bigint 0.5.5: some operations may branch on secret values (a timing side channel).
   # It comes from k256 0.13 through alloy-signer and coins-bip32, which the vault uses for the
-  # custody key: phrase derivation and its few signatures per sign-in. The fix (0.7.6+) needs
-  # k256 0.14, and no alloy release has it yet (alloy-rs/core#1147). alloy ignores this
-  # advisory for the same reason. Remove this once alloy and coins-bip32 move to k256 0.14,
-  # and before the vault holds the custody key or signs more often.
+  # custody key. The fix (0.7.6+) needs k256 0.14, and no alloy release has it yet
+  # (alloy-rs/core#1147; alloy-signer 2.6.1 still requires k256 0.13). alloy ignores this
+  # advisory for the same reason. The vault now holds the phrase behind Face ID, which this
+  # once said must wait: accepted by a maintainer (Nov 26, 2026), because exploiting it needs
+  # timing of the vault's few custody signatures on the phone itself, each behind Face ID,
+  # with no way to trigger them remotely. Remove this as soon as an alloy release on k256 0.14
+  # is 7 days old: bump alloy, check crypto-bigint 0.5 has left Cargo.lock, keep the vectors.
   # https://rustsec.org/advisories/RUSTSEC-2026-0387
   "RUSTSEC-2026-0387",
   # paste is unmaintained. A proc macro used by alloy-primitives at compile time; nothing of it

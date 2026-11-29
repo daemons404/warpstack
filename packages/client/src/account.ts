@@ -7,7 +7,7 @@ import { ContractError, InputError, type Api } from './api.ts'
 import { codeOf, toWarpError, warpError, type WarpError } from './errors.ts'
 
 // The signed-in account: sign-in makes an app key on the
-// phone and asks the phone's transient vault to approve it, through its native sheet; once the
+// phone and asks the phone's vault to approve it, through its native sheet; once the
 // node lists the key, the key signs a session challenge for this deployment's origin and the
 // server returns a session token. The token is renewed silently
 // before it expires, sent only on session routes and `messages.submit`, and re-verified once
@@ -46,7 +46,8 @@ export interface AppKeys {
 }
 
 /**
- * The phone's vault: it approves from its own native sheet, where the person types the phrase.
+ * The phone's vault: it approves from its own native sheet, with the phrase it holds behind Face ID
+ * or, the first time, the phrase typed there.
  * It approves only the key store's own pending key. `null` means the person cancelled.
  */
 export interface DeviceVault {

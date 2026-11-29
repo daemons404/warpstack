@@ -3,12 +3,12 @@ import {
   type KeyAddBody, type MessageBody, type MessageDataInput, type Result,
 } from '@warpstack/protocol'
 
-// The phone's app key and transient vault (M1.5 on the phone).
+// The phone's app key and vault.
 // The key's seed lives in the Keychain and is used only by the Rust core behind the
 // `WarpstackVault` native module, which this wraps. JavaScript encodes each message; native
 // code decodes it again, checks it against the purpose and the FID it stored, and signs the
-// exact bytes. The vault's approvals come from a native sheet, where the person types the
-// phrase; nothing here ever sees it.
+// exact bytes. The vault's approvals come from a native sheet: the phrase is typed there once,
+// then held on the phone behind Face ID or Touch ID. Nothing here ever sees it.
 
 export type PendingSignIn = { fid: number; nonce: number; /** Farcaster time. */ deadline: number; custody: string }
 

@@ -13,7 +13,10 @@
     ],
     "experiments": { "typedRoutes": false },
     "web": { "bundler": "metro", "output": "single", "favicon": "./assets/favicon.png" },
-    "ios": { "bundleIdentifier": "xyz.warpstack.app" },
+    "ios": {
+      "bundleIdentifier": "xyz.warpstack.app",
+      "infoPlist": { "NSFaceIDUsageDescription": "Face ID opens your recovery phrase, which the vault keeps on this phone, for each signature you approve." }
+    },
     "android": { "package": "xyz.warpstack.app" }
   }
 }

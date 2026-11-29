@@ -20,7 +20,7 @@ A Farcaster account has two kinds of key, and Warpstack keeps them apart.
 
 | Key | What it can do | Where it lives | When it's used |
 | --- | --- | --- | --- |
-| **Recovery phrase** (custody) | Everything: add and remove keys, transfer the account | Nowhere. You type it, it signs, it's wiped | Once per sign-in, and to remove a key |
+| **Recovery phrase** (custody) | Everything: add and remove keys, transfer the account | The phone's Keychain, behind Face ID or Touch ID and a Secure Enclave key, until you sign out | To register a key (sign-in, renewal) and to remove one, each time behind Face ID |
 | **App key** (Ed25519) | Post, reply, like, recast, follow. Nothing else | The phone's Keychain, wrapped by the Secure Enclave | Every action, and to open a server session |
 
 The app key is registered with only the posting scopes it needs and expires 30 days after its
@@ -43,8 +43,21 @@ things a browser or a server can't:
 - **Code signing.** The phone runs a signed build. The web has no equivalent, which is why
   browsers are read-only until they can be linked from the phone.
 
-The vault is **transient**: the phrase is used once to register the app key, then wiped. It's
-also wiped on cancel and when the app goes to the background. There is no way to reveal it.
+You type the phrase once, at sign-in. The vault checks it, signs, and then **holds** it, so
+renewing a key or revoking one needs only Face ID or Touch ID, not the phrase again:
+
+- It's kept in one Keychain item, on this device only and only while the phone has a passcode,
+  never synced to iCloud or backups. Reading it needs Face ID or Touch ID, with no passcode
+  fallback.
+- It's also encrypted to its own Secure Enclave key, which needs Face ID or Touch ID too.
+- Adding or removing a face or a finger makes both unreadable. The vault then deletes them and
+  asks for the phrase again. Nothing on the network is lost.
+- Signing out deletes it, and so does the phone's key being revoked or expiring.
+- Every signature shows a native sheet first, whose words Rust writes from the exact operation
+  it signs: the FID, its custody address, and the key's fingerprint.
+
+While you type it, the phrase is wiped on cancel and when the app goes to the background.
+There is no way to reveal it. A phone without Face ID or Touch ID enrolled can't sign in.
 
 ## Why Rust
 
@@ -65,9 +78,14 @@ Everything that touches the phrase or signs is in Rust, called from Swift throug
 ## What can go wrong, and what it can do
 
 **A compromised app bundle** (malicious JavaScript in the app) can post as you, as any posting
-key can, and can open the sign-in or remove-key sheet, which names what it's about to do. It
-can't see the phrase, read the app key's seed, get a signature for a different key, scope or
-expiry, or touch account ownership.
+key can, and can open the sign-in or remove-key sheet, which names what it's about to do and
+needs Face ID. It can't see the phrase, read the app key's seed, get a signature for a
+different key, scope or expiry, or touch account ownership.
+
+**A stolen phone** can't use the phrase without your face or finger. Someone who has the
+unlocked phone and can make you pass Face ID can: that's the cost of not retyping the phrase,
+and the same as most Farcaster apps. Anything else the phrase controls, such as Ethereum
+accounts at other indexes, is on the phone behind the same Face ID.
 
 **A hostile or compromised server** is still trusted for what you see, but not for what you do.
 
@@ -141,7 +159,12 @@ The sealed code is tested against reference vectors rebuilt from independent imp
 
 ## Known limits
 
-- **No Face ID yet.** Typing the phrase is the authorization for a sign-in.
+- **Face ID or Touch ID is required.** A phone without either enrolled can't sign in, and the
+  vault has no passcode fallback.
+- **The custody key's library has a known timing side channel.** The signing library underneath
+  (k256 0.13, through alloy) has an advisory for branching on secret values. Exploiting it
+  needs timing of the vault's few custody signatures on the phone itself, each behind Face ID.
+  The vault moves to the fixed version as soon as alloy releases it.
 - **iOS only.** Browsers are read-only, and there is no Android vault yet.
 - **Swift briefly holds keystrokes.** iOS hands each typed character to Swift as a string, and
   a pasted phrase passes through the pasteboard. Neither can be wiped. Paste empties the

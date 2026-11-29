@@ -1,5 +1,6 @@
 import ExpoModulesCore
 import Foundation
+import LocalAuthentication
 import Security
 import UIKit
 
@@ -9,9 +10,16 @@ import UIKit
 //
 // - App key signatures over `MessageData` bytes, each with a purpose that Rust checks against
 //   the decoded bytes and the FID stored here (not one JavaScript passes).
-// - A custody signature from the transient vault, which shows a native sheet built from the
-//   state stored here and takes the phrase in a native field. A key add takes no arguments:
-//   it can only add this phone's own pending key, for the sign-in stored with it.
+// - A custody signature from the vault, after a native sheet whose words Rust writes from the
+//   operation it signs. A key add takes no arguments: it can only add this phone's own pending
+//   key, for the sign-in stored with it.
+//
+// The vault holds the phrase (HeldStore.swift). Signing in always takes the phrase in the
+// sheet, and holds it once the vault has signed. Renewing and revoking then show the sheet and
+// ask for Face ID or Touch ID. With no phrase held for this FID and custody address (an
+// account signed in before the vault held it, biometrics changed, or the custody address
+// moved), they take the phrase in the sheet once and hold it. The held phrase goes when the
+// account's key does: on sign-out, when the key is gone, or when a new sign-in starts.
 //
 // Renewal adds before it forgets: while the current key is registered, `create` makes the
 // replacement in a second slot, the current key keeps signing until the node lists the new
@@ -76,7 +84,16 @@ final class VaultException: Exception, @unchecked Sendable {
   override var reason: String { text }
 }
 
-private func describe(_ e: Error) -> String {
+private func reason(of e: Error) -> String {
+  if let h = e as? HeldError {
+    switch h {
+    case .noBiometrics: return "Turn on Face ID or Touch ID first: the vault keeps your recovery phrase only behind them."
+    case .cancelled: return "Cancelled."
+    case .lockedOut: return "Face ID is locked after too many tries. Unlock the phone with its passcode, then try again."
+    case .invalidated: return "Face ID or Touch ID changed since your recovery phrase was saved, so the vault removed it. Try again and enter the phrase."
+    case .keychain(let status): return "The Keychain refused (\(status)). Unlock the phone and try again."
+    }
+  }
   if let v = e as? VaultError {
     switch v {
     case .Refused(let reason): return reason
@@ -93,6 +110,12 @@ private func describe(_ e: Error) -> String {
     }
   }
   return "\(e)"
+}
+
+/// A failed vault operation; cancelling, at the sheet or at Face ID, is `ERR_CANCELLED`.
+private func reject(_ promise: Promise, _ error: Error) {
+  if case HeldError.cancelled = error { return promise.reject("ERR_CANCELLED", "Cancelled.") }
+  promise.reject(VaultException(reason(of: error)))
 }
 
 public class WarpstackVaultModule: Module {
@@ -131,29 +154,76 @@ public class WarpstackVaultModule: Module {
     return n
   }
 
-  /// Presents the vault sheet; `sign` runs off the main thread with the phrase the person
-  /// typed, which stays in the Rust buffer: Swift never holds it. The buffer is wiped once
-  /// signed or cancelled.
-  private func askForPhrase<T>(heading: String, message: String, action: String, promise: Promise, sign: @escaping (PhraseBuffer) throws -> T, done: @escaping (T) -> [String: Any]) {
+  /// Signs `op` after the native sheet. With a phrase held for `fid` and `custody`, and `useHeld`,
+  /// the sheet only confirms and Face ID opens the held phrase. Otherwise the person types the
+  /// phrase into the sheet; Rust checks it and finds the custody account, the vault signs, and
+  /// only then is the phrase held. The phrase stays in Rust's buffer or in `Data` that is wiped,
+  /// never a Swift string. Runs on the main queue; the signing runs off it.
+  private func custodyApproval(op: CustodyOp, fid: UInt64, custody: Data, useHeld: Bool, promise: Promise, done: @escaping (CustodyApproval) -> [String: Any]?) {
+    let text: SheetText
+    do {
+      text = try describe(op: op)
+    } catch {
+      return reject(promise, error)
+    }
+    guard HeldStore.biometricsReady() else { return reject(promise, HeldError.noBiometrics) }
     guard !sheetOpen, let top = appContext?.utilities?.currentViewController() else {
       promise.reject(VaultException("The vault is already open."))
       return
     }
+    let finish = { (approval: CustodyApproval) in
+      if let out = done(approval) { promise.resolve(out) } else { promise.reject(VaultException("The vault signed something else.")) }
+    }
+    let biometry = HeldStore.biometryName()
+    let meta = useHeld ? HeldStore.peek() : nil
+    if let meta, meta.fid == fid, meta.custody == custody {
+      sheetOpen = true
+      let note = "Your recovery phrase is kept on this phone, behind \(biometry). \(biometry) opens it for this signature only."
+      let sheet = VaultSheet(heading: text.heading, message: text.body, actionTitle: text.action, note: note, phrase: nil) { [weak self] approved in
+        self?.sheetOpen = false
+        guard approved else { return promise.reject("ERR_CANCELLED", "Cancelled.") }
+        HeldStore.authenticate(reason: text.heading) { result in
+          switch result {
+          case .failure(let e): reject(promise, e)
+          case .success(let context):
+            DispatchQueue.global(qos: .userInitiated).async {
+              defer { context.invalidate() }
+              do {
+                var phrase = try HeldStore.load(context: context)
+                defer { phrase.resetBytes(in: 0..<phrase.count) }
+                finish(try approveCustody(held: phrase, accountIndex: meta.index, op: op, now: farcasterNow()))
+              } catch {
+                reject(promise, error)
+              }
+            }
+          }
+        }
+      }
+      top.present(sheet, animated: true)
+      return
+    }
     sheetOpen = true
-    let phrase = PhraseBuffer(length: 24)
-    let sheet = VaultSheet(heading: heading, message: message, actionTitle: action, phrase: phrase) { [weak self] approved in
+    let note = "The vault checks your recovery phrase, signs, and keeps it on this phone behind \(biometry) until you sign out, so you won't type it again here."
+    let buffer = PhraseBuffer(length: 24)
+    let sheet = VaultSheet(heading: text.heading, message: text.body, actionTitle: text.action, note: note, phrase: buffer) { [weak self] approved in
       self?.sheetOpen = false
       guard approved else {
-        phrase.clear()
-        promise.reject("ERR_CANCELLED", "Cancelled.")
-        return
+        buffer.clear()
+        return promise.reject("ERR_CANCELLED", "Cancelled.")
       }
       DispatchQueue.global(qos: .userInitiated).async {
-        defer { phrase.clear() }
+        defer { buffer.clear() }
         do {
-          promise.resolve(done(try sign(phrase)))
+          // Wiped in place: a `var` copy of `held.phrase` would share its bytes until written,
+          // and wiping that copy would leave these.
+          var held = try holdPhrase(phrase: buffer, custody: custody)
+          defer { held.phrase.resetBytes(in: 0..<held.phrase.count) }
+          let approval = try approveCustody(held: held.phrase, accountIndex: held.accountIndex, op: op, now: farcasterNow())
+          // Held only once it has signed: a phrase that can't sign this is never stored.
+          try HeldStore.save(phrase: held.phrase, meta: HeldMeta(index: held.accountIndex, fid: fid, custody: custody))
+          finish(approval)
         } catch {
-          promise.reject(VaultException(describe(error)))
+          reject(promise, error)
         }
       }
     }
@@ -180,7 +250,7 @@ public class WarpstackVaultModule: Module {
         } catch StoreError.corrupt {
           return nil
         } catch {
-          throw VaultException(describe(error))
+          throw VaultException(reason(of: error))
         }
       }
     }
@@ -208,10 +278,14 @@ public class WarpstackVaultModule: Module {
         } catch let e as VaultException {
           throw e
         } catch {
-          throw VaultException(describe(error))
+          throw VaultException(reason(of: error))
         }
-        // A renewal key belongs to a registered key; without one it's left over.
-        if slot === self.store { self.next.delete() }
+        // A renewal key belongs to a registered key, and so does a held phrase: a new sign-in
+        // starts without either, so it always takes the phrase.
+        if slot === self.store {
+          self.next.delete()
+          HeldStore.delete()
+        }
         var seed = Data(count: 32)
         let status = seed.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
         defer { seed.resetBytes(in: 0..<32) }
@@ -221,7 +295,7 @@ public class WarpstackVaultModule: Module {
         do {
           try slot.save(seed: seed, state: AppKeyState(publicKey: publicKey, fid: nil, pending: pending))
         } catch {
-          throw VaultException(describe(error))
+          throw VaultException(reason(of: error))
         }
         return publicKey
       }
@@ -249,14 +323,14 @@ public class WarpstackVaultModule: Module {
         } catch let e as VaultException {
           throw e
         } catch {
-          throw VaultException(describe(error))
+          throw VaultException(reason(of: error))
         }
       }
     }
 
     /// Forgets the key, if it's still the one named: the current key, with any renewal key
-    /// waiting on it, or just the renewal key. An unreadable item goes too; a Keychain that
-    /// can't be read, or a newer record, is left alone.
+    /// waiting on it and the held phrase, or just the renewal key. An unreadable item goes too;
+    /// a Keychain that can't be read, or a newer record, is left alone.
     AsyncFunction("clear") { (publicKey: String) throws in
       guard let key = unhex(publicKey, count: 32) else { throw VaultException("Bad key.") }
       try self.locked {
@@ -274,10 +348,11 @@ public class WarpstackVaultModule: Module {
         } catch StoreError.corrupt {
           // Nothing in it can sign.
         } catch {
-          throw VaultException(describe(error))
+          throw VaultException(reason(of: error))
         }
         self.store.delete()
         self.next.delete()
+        HeldStore.delete()
       }
     }
 
@@ -308,7 +383,7 @@ public class WarpstackVaultModule: Module {
         let s = try appKeySign(seedBytes: cur.seed, purpose: p, data: bytes)
         return ["hash": hex(s.hash), "signature": hex(s.signature)]
       } catch {
-        throw VaultException(describe(error))
+        throw VaultException(reason(of: error))
       }
     }
 
@@ -326,7 +401,7 @@ public class WarpstackVaultModule: Module {
       do {
         return hex(try appKeySignSession(seedBytes: cur.seed, origin: origin, nonce: nonceBytes))
       } catch {
-        throw VaultException(describe(error))
+        throw VaultException(reason(of: error))
       }
     }
 
@@ -351,29 +426,12 @@ public class WarpstackVaultModule: Module {
         promise.reject(VaultException("The sign-in expired. Start again."))
         return
       }
-      let can = "post and delete casts, like and recast, follow and unfollow, and edit the profile, including which verified address is primary"
-      let cannot = "It can't move the account, change its recovery address or add other keys."
-      let message = w.renewing
-        ? """
-          This replaces this phone's key for FID \(p.fid), which expires soon, with a new one that can do the same: \(can).
-
-          \(cannot) The old key keeps working until the new one is active, then this phone forgets it and it expires on its own.
-
-          New key \(fingerprint(key))
-          """
-        : """
-          This lets this app post as FID \(p.fid): \(can).
-
-          \(cannot) The key stays on this phone, expires 30 days after it was last used, and can be revoked from Settings or any other Farcaster app.
-
-          Key \(fingerprint(key))
-          """
-      let heading = w.renewing ? "Renew FID \(p.fid)'s key" : "Sign in as FID \(p.fid)"
-      self.askForPhrase(heading: heading, message: message, action: w.renewing ? "Renew" : "Approve", promise: promise, sign: { phrase in
-        try approveKeyAdd(phrase: phrase, appKey: key, fid: p.fid, custody: custody, nonce: p.nonce, deadline: p.deadline, now: farcasterNow())
-      }, done: { a in
-        ["custodySignature": hex(a.custodySignature), "metadata": hex(a.metadata), "scopes": a.scopes.map { Int($0) }, "ttl": Int(a.ttl)]
-      })
+      let op = CustodyOp.addAppKey(fid: p.fid, key: key, custody: custody, nonce: p.nonce, deadline: p.deadline, renewal: w.renewing)
+      // A sign-in always takes the phrase; a renewal uses the held one.
+      self.custodyApproval(op: op, fid: p.fid, custody: custody, useHeld: w.renewing, promise: promise) { a in
+        guard case let .keyAdd(custodySignature, metadata, scopes, ttl) = a else { return nil }
+        return ["custodySignature": hex(custodySignature), "metadata": hex(metadata), "scopes": scopes.map { Int($0) }, "ttl": Int(ttl)]
+      }
     }.runOnQueue(.main)
 
     /// The vault's custody removal of another of the account's keys, after the native sheet.
@@ -393,14 +451,11 @@ public class WarpstackVaultModule: Module {
         promise.reject(VaultException("Sign out to revoke this phone's own key."))
         return
       }
-      let message = """
-        This removes key \(fingerprint(key)) from FID \(fid). Whatever is signed in with it, another phone, a browser or another app, is signed out.
-        """
-      self.askForPhrase(heading: "Revoke a key", message: message, action: "Revoke", promise: promise, sign: { phrase in
-        try approveKeyRemove(phrase: phrase, fid: fid, key: key, custody: custody, nonce: nonce, deadline: deadline, now: farcasterNow())
-      }, done: { a in
-        ["signature": hex(a.signature)]
-      })
+      let op = CustodyOp.removeKey(fid: fid, key: key, custody: custody, nonce: nonce, deadline: deadline)
+      self.custodyApproval(op: op, fid: fid, custody: custody, useHeld: true, promise: promise) { a in
+        guard case let .keyRemove(signature) = a else { return nil }
+        return ["signature": hex(signature)]
+      }
     }.runOnQueue(.main)
   }
 }

@@ -30,7 +30,7 @@ Workers, or locally with no Cloudflare account.
 | Package | What it does |
 | --- | --- |
 | [`protocol`](packages/protocol) | Builds, signs and checks Farcaster messages. Sealed core. |
-| [`wallet`](packages/wallet) | The phone's vault: your recovery phrase is typed into a native screen, used once and wiped, and never reaches JavaScript. The app's own key lives in the Keychain, wrapped by the Secure Enclave. Sealed core. |
+| [`wallet`](packages/wallet) | The phone's vault: your recovery phrase is typed once into a native screen, kept on the phone behind Face ID or Touch ID until you sign out, and never reaches JavaScript. The app's own key lives in the Keychain, wrapped by the Secure Enclave. Sealed core. |
 | [`contract`](packages/contract) | The API, defined once as typed routes. |
 | [`api`](packages/api) | The Cloudflare Worker: follows Snapchain into a cast index, keeps each user's private state in a Durable Object. Holds no key that can act as you. |
 | [`client`](packages/client) | The headless data layer and React hooks. |

@@ -6,8 +6,8 @@ use serde_json::Value;
 use std::sync::Arc;
 
 use warpstack_vault::{
-    app_key_public_key, app_key_sign, app_key_sign_session, approve_key_add, approve_key_remove,
-    PhraseBuffer, SignPurpose,
+    app_key_public_key, app_key_sign, app_key_sign_session, approve_custody, hold_phrase,
+    CustodyApproval, CustodyOp, PhraseBuffer, SignPurpose,
 };
 
 fn hex(s: &Value) -> Vec<u8> {
@@ -25,41 +25,57 @@ fn vectors() -> Value {
 #[test]
 fn custody_signatures_match_typescript() {
     let v = vectors();
-    // The phrase reaches the core as the sheet gives it: pasted into its buffer.
+    // The phrase reaches the core as the sheet gives it: pasted into its buffer, then held.
     let phrase = Arc::new(PhraseBuffer::new(24));
     phrase.paste(0, v["phrase"].as_str().unwrap().as_bytes().to_vec());
     assert!(phrase.is_valid());
     let now = v["now"].as_u64().unwrap() as u32;
+
     let a = &v["keyAdd"];
-    let got = approve_key_add(
-        phrase.clone(),
-        hex(&v["appKey"]),
-        a["fid"].as_u64().unwrap(),
-        hex(&a["custody"]),
-        a["nonce"].as_u64().unwrap() as u32,
-        a["deadline"].as_u64().unwrap() as u32,
-        now,
-    )
-    .unwrap();
-    assert_eq!(got.custody_signature, hex(&a["custodySignature"]));
-    assert_eq!(got.metadata, hex(&a["metadata"]));
+    let held = hold_phrase(phrase.clone(), hex(&a["custody"])).unwrap();
+    assert_eq!(held.phrase, v["phrase"].as_str().unwrap().as_bytes());
     assert_eq!(
-        u64::from(got.account_index),
+        u64::from(held.account_index),
         a["accountIndex"].as_u64().unwrap()
     );
+    let op = CustodyOp::AddAppKey {
+        fid: a["fid"].as_u64().unwrap(),
+        key: hex(&v["appKey"]),
+        custody: hex(&a["custody"]),
+        nonce: a["nonce"].as_u64().unwrap() as u32,
+        deadline: a["deadline"].as_u64().unwrap() as u32,
+        renewal: false,
+    };
+    let CustodyApproval::KeyAdd {
+        custody_signature,
+        metadata,
+        ..
+    } = approve_custody(held.phrase.clone(), held.account_index, op, now).unwrap()
+    else {
+        panic!("not a key add")
+    };
+    assert_eq!(custody_signature, hex(&a["custodySignature"]));
+    assert_eq!(metadata, hex(&a["metadata"]));
 
     let r = &v["keyRemove"];
-    let got = approve_key_remove(
-        phrase,
-        r["fid"].as_u64().unwrap(),
-        hex(&r["key"]),
-        hex(&r["custody"]),
-        r["nonce"].as_u64().unwrap() as u32,
-        r["deadline"].as_u64().unwrap() as u32,
-        now,
-    )
-    .unwrap();
-    assert_eq!(got.signature, hex(&r["signature"]));
+    let held = hold_phrase(phrase, hex(&r["custody"])).unwrap();
+    assert_eq!(
+        u64::from(held.account_index),
+        r["accountIndex"].as_u64().unwrap()
+    );
+    let op = CustodyOp::RemoveKey {
+        fid: r["fid"].as_u64().unwrap(),
+        key: hex(&r["key"]),
+        custody: hex(&r["custody"]),
+        nonce: r["nonce"].as_u64().unwrap() as u32,
+        deadline: r["deadline"].as_u64().unwrap() as u32,
+    };
+    let CustodyApproval::KeyRemove { signature } =
+        approve_custody(held.phrase, held.account_index, op, now).unwrap()
+    else {
+        panic!("not a key remove")
+    };
+    assert_eq!(signature, hex(&r["signature"]));
 }
 
 #[test]

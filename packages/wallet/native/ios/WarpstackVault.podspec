@@ -3,7 +3,7 @@
 Pod::Spec.new do |s|
   s.name           = 'WarpstackVault'
   s.version        = '0.0.0'
-  s.summary        = 'Warpstack transient vault and app key store'
+  s.summary        = 'Warpstack vault and app key store'
   s.license        = 'MIT'
   s.author         = 'Warpstack'
   s.homepage       = 'https://github.com/daemons404/warpstack'
@@ -13,6 +13,7 @@ Pod::Spec.new do |s|
   s.swift_version  = '5.9'
 
   s.dependency 'ExpoModulesCore'
+  s.frameworks = 'LocalAuthentication'
 
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',
