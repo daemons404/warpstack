@@ -85,6 +85,7 @@ export class PooledSnapchain implements Snapchain {
   reactionsByFid(fid: Fid, kind: 'like' | 'recast', page: PageRequest) { return this.first(a => a.reactionsByFid(fid, kind, page)) }
   signers(fid: Fid, requesterFids: readonly Fid[]) { return this.first(a => a.signers(fid, requesterFids)) }
   custodyOf(fid: Fid): UpstreamResult<string | null> { return this.first(a => a.custodyOf(fid)) }
+  fidOf(address: string): UpstreamResult<Fid | null> { return this.first(a => a.fidOf(address)) }
 
   /**
    * Submits to the first two nodes that answer. Accepted by either is accepted; otherwise a

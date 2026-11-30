@@ -2,7 +2,7 @@ import { err, ok, type CastHash, type EventId, type Fid, type ShardIndex } from 
 import type { z } from 'zod'
 import { FARCASTER_EPOCH, type Result } from '@warpstack/protocol'
 import {
-  EventsResponse, HubEvent, InfoResponse, MESSAGE_TYPE_NUMBERS, MessagesResponse, OnChainEventsResponse, SignersResponse,
+  EventsResponse, HubEvent, IdRegistryEventResponse, InfoResponse, MESSAGE_TYPE_NUMBERS, MessagesResponse, OnChainEventsResponse, SignersResponse,
   StorageLimitsResponse, SubmitResponse, UserNameProofResponse, Message, type CastId,
 } from '../core/snapchain-types.ts'
 import type {
@@ -17,6 +17,13 @@ export type SnapchainNode = { url: string; accessToken?: string | undefined }
 // and has no page token; list endpoints that span shards return up to `pageSize` per shard.
 
 const TIMEOUT_MS = 8_000
+/**
+ * The public node answers an address that owns no FID only after about 17 to 29 seconds, and
+ * works on about four such lookups at a time, queueing the rest (measured Nov 29, 2026; an
+ * owner comes back in a quarter of a second). Shorter, a miss would time out and read as the
+ * node being down.
+ */
+const FID_OF_TIMEOUT_MS = 60_000
 
 export class HttpSnapchain implements Snapchain {
   constructor(private readonly node: SnapchainNode, private readonly fetcher: typeof fetch = (input, init) => fetch(input, init)) {}
@@ -34,14 +41,14 @@ export class HttpSnapchain implements Snapchain {
     return headers
   }
 
-  private async get<T>(path: string, params: Record<string, string | number | boolean | undefined>, schema: z.ZodType<T>):
+  private async get<T>(path: string, params: Record<string, string | number | boolean | undefined>, schema: z.ZodType<T>, timeoutMs = TIMEOUT_MS):
     UpstreamResult<T | null> {
     const url = new URL(path, this.node.url)
     for (const [k, v] of Object.entries(params)) if (v !== undefined) url.searchParams.set(k, String(v))
     const headers = this.headers()
     let res: Response
     try {
-      res = await this.fetcher(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) })
+      res = await this.fetcher(url, { headers, signal: AbortSignal.timeout(timeoutMs) })
     } catch (e) {
       return err(unavailable(`${path}: ${String(e)}`))
     }
@@ -159,6 +166,15 @@ export class HttpSnapchain implements Snapchain {
       .filter(e => e.idRegisterEventBody && /^(Register|Transfer)$/i.test(e.idRegisterEventBody.eventType) && e.idRegisterEventBody.to.length === 42)
       .sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
     return ok(owners.at(-1)?.idRegisterEventBody?.to ?? null)
+  }
+
+  async fidOf(address: string): UpstreamResult<Fid | null> {
+    const r = await this.get('/v1/onChainIdRegistryEventByAddress', { address }, IdRegistryEventResponse, FID_OF_TIMEOUT_MS)
+    if (!r.ok) return r
+    // Only an event that sent the FID to this address names it; anything else names nothing.
+    const e = r.value
+    const to = e?.idRegisterEventBody?.to.toLowerCase()
+    return ok(e && to === address.toLowerCase() && /^(Register|Transfer)$/i.test(e.idRegisterEventBody?.eventType ?? '') ? e.fid as Fid : null)
   }
 
   async submitMessage(bytes: Uint8Array): Promise<Result<{ hash: string }, SubmitError>> {

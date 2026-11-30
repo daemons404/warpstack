@@ -13,6 +13,6 @@ export const readOnlySnapchain = (inner: Snapchain): Snapchain => {
     heads: () => inner.heads(),
     castById: off, castsByFid: off, castsByParent: off, reactionsByCast: off,
     linksByFid: off, linksByTarget: off, userData: off, verifications: off, storageLimits: off, fidByUsername: off,
-    castsByMention: off, reactionsByFid: off, signers: off, custodyOf: off, submitMessage: off,
+    castsByMention: off, reactionsByFid: off, signers: off, custodyOf: off, fidOf: off, submitMessage: off,
   }
 }

@@ -22,6 +22,7 @@ exports[`OpenAPI > documents every route with its facts as extensions 1`] = `
   "/api/session/media",
   "/api/session/verify",
   "/api/signers",
+  "/api/signers/find",
   "/api/signers/registration",
   "/api/signers/request",
   "/api/usernames/{username}",

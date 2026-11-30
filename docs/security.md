@@ -43,8 +43,17 @@ things a browser or a server can't:
 - **Code signing.** The phone runs a signed build. The web has no equivalent, which is why
   browsers are read-only until they can be linked from the phone.
 
-You type the phrase once, at sign-in. The vault checks it, signs, and then **holds** it, so
-renewing a key or revoking one needs only Face ID or Touch ID, not the phrase again:
+You type the phrase once, at sign-in, and nothing else: no username or FID. The vault gives
+the app only the addresses of the phrase's first ten Ethereum accounts, and the app asks the
+deployment which FID each one is the custody address of (account 0 first, where the Farcaster
+app keeps it; the other nine only if account 0 owns none, which can take the public node a
+minute). Meanwhile the phrase waits in Rust's buffer for that sign-in's approval alone: at most
+five minutes, wiped on cancel and when the app goes to the background. The approval sheet names
+the FID and custody address found, and the vault signs only if the phrase holds that custody
+address.
+
+The vault checks it, signs, and then **holds** it, so renewing a key or revoking one needs only
+Face ID or Touch ID, not the phrase again:
 
 - It's kept in one Keychain item, on this device only and only while the phone has a passcode,
   never synced to iCloud or backups. Reading it needs Face ID or Touch ID, with no passcode
@@ -97,6 +106,7 @@ accounts at other indexes, is on the phone behind the same Face ID.
 | Misreport which keys you have | Add or remove a key | Key changes are signed by your phrase or the key itself |
 | Point an action at the wrong target: show one cast under another cast's ID, or one person under another's FID, so your like, recast, reply, unfollow or delete lands on that one | Make you sign anything but the action you chose, as you | The phone signs the action you tapped for the ID the server gave it; it can't check that ID against what was on screen |
 | Read what it stores for you: your sessions, notifications and history | Read your keys, phrase, drafts or followed channels | They never leave the phone |
+| Learn the addresses of your phrase's first ten accounts at sign-in, linking any other accounts on it to your FID | Sign you in to an account your phrase doesn't hold | The sheet names the FID it found, and the vault signs only for the custody address its phrase derives |
 
 **A stolen server session** lets someone read what the server shows you. It can't post: writes
 need a signature from the app key. Sessions last 24 hours, are stored only as hashes, and end

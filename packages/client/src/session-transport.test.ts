@@ -23,7 +23,7 @@ const page = { items: [], next: { kind: 'end' }, rev: 1 }
 describe('the session transport', () => {
   it('keeps the token off exactly the routes that run before a session exists', () => {
     expect([...PRE_SESSION_PATHS].sort()).toEqual([
-      '/api/meta', '/api/session/challenge', '/api/session/verify', '/api/signers/registration', '/api/signers/request',
+      '/api/meta', '/api/session/challenge', '/api/session/verify', '/api/signers/find', '/api/signers/registration', '/api/signers/request',
     ])
   })
 

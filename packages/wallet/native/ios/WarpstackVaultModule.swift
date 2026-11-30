@@ -14,11 +14,16 @@ import UIKit
 //   operation it signs. A key add takes no arguments: it can only add this phone's own pending
 //   key, for the sign-in stored with it.
 //
-// The vault holds the phrase (HeldStore.swift). Signing in always takes the phrase in the
-// sheet, and holds it once the vault has signed. Renewing and revoking then show the sheet and
-// ask for Face ID or Touch ID. With no phrase held for this FID and custody address (an
-// account signed in before the vault held it, biometrics changed, or the custody address
-// moved), they take the phrase in the sheet once and hold it. The held phrase goes when the
+// Signing in starts with the phrase: `enterPhrase` takes it in the sheet, and JavaScript gets
+// back only the addresses of its first ten accounts, to look up which FID it owns. The phrase
+// waits here, in Rust's buffer, for that sign-in's approval alone: at most five minutes, wiped
+// when the app leaves the foreground, when the person cancels, and once it has signed. The
+// approval then only confirms; without a waiting phrase it takes the phrase in its sheet.
+//
+// The vault holds the phrase (HeldStore.swift) once the sign-in has signed with it. Renewing
+// and revoking then show the sheet and ask for Face ID or Touch ID. With no phrase held for
+// this FID and custody address (an account signed in before the vault held it, biometrics
+// changed, or the custody address moved), they take the phrase in the sheet once and hold it. The held phrase goes when the
 // account's key does: on sign-out, when the key is gone, or when a new sign-in starts.
 //
 // Renewal adds before it forgets: while the current key is registered, `create` makes the
@@ -125,6 +130,28 @@ public class WarpstackVaultModule: Module {
   /// Keychain changes happen one at a time.
   private let lock = NSLock()
   private var sheetOpen = false
+  /// The phrase typed by `enterPhrase`, waiting for its sign-in's approval until `until`. Main queue only.
+  private var entered: (buffer: PhraseBuffer, until: Date)?
+  private static let enteredSeconds: TimeInterval = 5 * 60
+  private var backgroundObserver: NSObjectProtocol?
+  /// Counts the times the app left the foreground, so a phrase read before one is never kept after it.
+  private var backgrounded = 0
+
+  private func forgetEntered() {
+    entered?.buffer.clear()
+    entered = nil
+  }
+
+  /// The waiting phrase, now the caller's to wipe, or nil if there's none or it expired.
+  private func takeEntered() -> PhraseBuffer? {
+    guard let e = entered else { return nil }
+    entered = nil
+    guard e.until > Date() else {
+      e.buffer.clear()
+      return nil
+    }
+    return e.buffer
+  }
 
   private func locked<T>(_ f: () throws -> T) throws -> T {
     lock.lock()
@@ -155,11 +182,13 @@ public class WarpstackVaultModule: Module {
   }
 
   /// Signs `op` after the native sheet. With a phrase held for `fid` and `custody`, and `useHeld`,
-  /// the sheet only confirms and Face ID opens the held phrase. Otherwise the person types the
-  /// phrase into the sheet; Rust checks it and finds the custody account, the vault signs, and
-  /// only then is the phrase held. The phrase stays in Rust's buffer or in `Data` that is wiped,
-  /// never a Swift string. Runs on the main queue; the signing runs off it.
-  private func custodyApproval(op: CustodyOp, fid: UInt64, custody: Data, useHeld: Bool, promise: Promise, done: @escaping (CustodyApproval) -> [String: Any]?) {
+  /// the sheet only confirms and Face ID opens the held phrase. With `useEntered` and a phrase
+  /// waiting from `enterPhrase`, the sheet only confirms and signs with that. Otherwise the
+  /// person types the phrase into the sheet. Either way Rust checks a typed phrase and finds the
+  /// custody account, the vault signs, and only then is the phrase held. The phrase stays in
+  /// Rust's buffer or in `Data` that is wiped, never a Swift string. Runs on the main queue; the
+  /// signing runs off it.
+  private func custodyApproval(op: CustodyOp, fid: UInt64, custody: Data, useHeld: Bool, useEntered: Bool = false, promise: Promise, done: @escaping (CustodyApproval) -> [String: Any]?) {
     let text: SheetText
     do {
       text = try describe(op: op)
@@ -202,15 +231,8 @@ public class WarpstackVaultModule: Module {
       top.present(sheet, animated: true)
       return
     }
-    sheetOpen = true
-    let note = "The vault checks your recovery phrase, signs, and keeps it on this phone behind \(biometry) until you sign out, so you won't type it again here."
-    let buffer = PhraseBuffer(length: 24)
-    let sheet = VaultSheet(heading: text.heading, message: text.body, actionTitle: text.action, note: note, phrase: buffer) { [weak self] approved in
-      self?.sheetOpen = false
-      guard approved else {
-        buffer.clear()
-        return promise.reject("ERR_CANCELLED", "Cancelled.")
-      }
+    /// Signs with a typed phrase and then holds it, off the main queue; the buffer is wiped either way.
+    let signTyped = { (buffer: PhraseBuffer) in
       DispatchQueue.global(qos: .userInitiated).async {
         defer { buffer.clear() }
         do {
@@ -227,11 +249,112 @@ public class WarpstackVaultModule: Module {
         }
       }
     }
+    sheetOpen = true
+    // An expired phrase from `enterPhrase` is wiped, never used.
+    if useEntered, let e = entered, e.until <= Date() { forgetEntered() }
+    if useEntered, entered != nil {
+      let note = "The vault signs with the recovery phrase you just typed, then keeps it on this phone behind \(biometry) until you sign out."
+      let sheet = VaultSheet(heading: text.heading, message: text.body, actionTitle: text.action, note: note, phrase: nil) { [weak self] approved in
+        self?.sheetOpen = false
+        // Taken only now, so leaving the app while the sheet was open still wiped it.
+        let buffer = self?.takeEntered()
+        guard approved else {
+          buffer?.clear()
+          return promise.reject("ERR_CANCELLED", "Cancelled.")
+        }
+        guard let buffer else {
+          return promise.reject(VaultException("The vault cleared your recovery phrase because you left the app or it waited over five minutes. Approve again to type it."))
+        }
+        signTyped(buffer)
+      }
+      top.present(sheet, animated: true)
+      return
+    }
+    let note = "The vault checks your recovery phrase, signs, and keeps it on this phone behind \(biometry) until you sign out, so you won't type it again here."
+    let buffer = PhraseBuffer(length: 24)
+    let sheet = VaultSheet(heading: text.heading, message: text.body, actionTitle: text.action, note: note, phrase: buffer) { [weak self] approved in
+      self?.sheetOpen = false
+      guard approved else {
+        buffer.clear()
+        return promise.reject("ERR_CANCELLED", "Cancelled.")
+      }
+      signTyped(buffer)
+    }
     top.present(sheet, animated: true)
   }
 
   public func definition() -> ModuleDefinition {
     Name("WarpstackVault")
+
+    // A phrase typed for a sign-in never waits in the background.
+    OnCreate {
+      // The module lives as long as the app; the observer goes with it in OnDestroy.
+      self.backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+        self.backgrounded += 1
+        self.forgetEntered()
+      }
+    }
+
+    OnDestroy {
+      if let o = self.backgroundObserver { NotificationCenter.default.removeObserver(o) }
+      DispatchQueue.main.async { self.forgetEntered() }
+    }
+
+    /// Starts a sign-in: the person types the recovery phrase into the vault's sheet, and
+    /// JavaScript gets back only the addresses of its first ten accounts, in order, to look up
+    /// which FID it owns. The phrase waits here for that sign-in's `approveKeyAdd`.
+    AsyncFunction("enterPhrase") { (promise: Promise) in
+      guard HeldStore.biometricsReady() else { return reject(promise, HeldError.noBiometrics) }
+      guard !self.sheetOpen, let top = self.appContext?.utilities?.currentViewController() else {
+        promise.reject(VaultException("The vault is already open."))
+        return
+      }
+      self.forgetEntered()
+      self.sheetOpen = true
+      let buffer = PhraseBuffer(length: 24)
+      let sheet = VaultSheet(
+        heading: "Sign in with your recovery phrase",
+        message: "Type your Farcaster recovery phrase. The vault reads it here to find your account: the app gets only the addresses it controls, never the phrase.",
+        actionTitle: "Continue",
+        note: "Next, the vault shows the account it found and asks you to approve a key for this phone. Leaving the app clears the phrase.",
+        phrase: buffer
+      ) { approved in
+        self.sheetOpen = false
+        guard approved else {
+          buffer.clear()
+          return promise.reject("ERR_CANCELLED", "Cancelled.")
+        }
+        let generation = self.backgrounded
+        DispatchQueue.global(qos: .userInitiated).async {
+          do {
+            let addresses = try custodyAddresses(phrase: buffer)
+            DispatchQueue.main.async {
+              // The app may have left the foreground, and even come back, while Rust derived them.
+              guard self.backgrounded == generation, UIApplication.shared.applicationState != .background else {
+                buffer.clear()
+                return promise.reject(VaultException("You left the app, so the vault cleared your phrase. Start again."))
+              }
+              let ttl = WarpstackVaultModule.enteredSeconds
+              self.entered = (buffer, Date().addingTimeInterval(ttl))
+              // Wiped after five minutes even if no approval ever comes for it.
+              DispatchQueue.main.asyncAfter(deadline: .now() + ttl) {
+                if self.entered?.buffer === buffer { self.forgetEntered() }
+              }
+              promise.resolve(addresses.map(hex))
+            }
+          } catch {
+            buffer.clear()
+            reject(promise, error)
+          }
+        }
+      }
+      top.present(sheet, animated: true)
+    }.runOnQueue(.main)
+
+    /// Wipes the phrase waiting from `enterPhrase`: no account matched, or the person stopped.
+    AsyncFunction("forgetPhrase") {
+      self.forgetEntered()
+    }.runOnQueue(.main)
 
     /// The stored account, or nil, with the renewal key waiting for approval as `next`. An
     /// unreadable item reads as no key but stays in place until a new sign-in replaces it; a
@@ -427,8 +550,9 @@ public class WarpstackVaultModule: Module {
         return
       }
       let op = CustodyOp.addAppKey(fid: p.fid, key: key, custody: custody, nonce: p.nonce, deadline: p.deadline, renewal: w.renewing)
-      // A sign-in always takes the phrase; a renewal uses the held one.
-      self.custodyApproval(op: op, fid: p.fid, custody: custody, useHeld: w.renewing, promise: promise) { a in
+      // A sign-in signs with the phrase just typed, from `enterPhrase` or its own sheet; a
+      // renewal uses the held one.
+      self.custodyApproval(op: op, fid: p.fid, custody: custody, useHeld: w.renewing, useEntered: !w.renewing, promise: promise) { a in
         guard case let .keyAdd(custodySignature, metadata, scopes, ttl) = a else { return nil }
         return ["custodySignature": hex(custodySignature), "metadata": hex(metadata), "scopes": scopes.map { Int($0) }, "ttl": Int(ttl)]
       }

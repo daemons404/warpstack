@@ -1,6 +1,6 @@
 import { meta, ProcedureContract, type RouterContract } from '@orpc/contract'
 import { z } from 'zod'
-import { CastHash, ChannelKey, Count, Fid, Fname, HttpsUrl, Rev, Timestamp } from './codecs.ts'
+import { Address, CastHash, ChannelKey, Count, Fid, Fname, HttpsUrl, Rev, Timestamp } from './codecs.ts'
 import { define } from './define-routes.ts'
 import {
   AppKey, Capabilities, Cast, CastOrTombstone, Channel, EmbedMetadata, KeyHex, MessageState, Notification, Session, SessionChallenge, SignerRegistration,
@@ -36,7 +36,7 @@ const withPaths = <T extends RouterContract>(router: T, path: string[] = []): T 
  * (`__snapshots__/openapi.json`) bumps it: minor for an addition, major for anything an older
  * client would mis-read.
  */
-export const CONTRACT_VERSION = '0.3.0'
+export const CONTRACT_VERSION = '0.4.0'
 
 export const contract = withPaths({
   feed: {
@@ -206,6 +206,17 @@ export const contract = withPaths({
       errors: ['NOT_FOUND'],
       input: z.object({ fid: Fid, key: KeyHex }),
       output: SignerRegistration,
+    }),
+    /**
+     * The FID `address` is the custody address of now, for signing in with a phrase before any
+     * key or session exists: the vault gives the app its accounts' addresses, not an FID.
+     * `NOT_FOUND` when it owns none. A miss can take the public node half a minute.
+     */
+    find: read({
+      path: '/api/signers/find', auth: 'none', fresh: '0s', cost: 'upstream',
+      errors: ['NOT_FOUND'],
+      input: z.object({ address: Address }),
+      output: z.object({ fid: Fid }),
     }),
     /** The session FID's keys, onchain and gasless, with scopes and expiry. */
     list: read({

@@ -196,6 +196,15 @@ export const router = pub.router({
         key: k ? { state: 'active' as const, ...(k.expiresAt ? { expiresAt: k.expiresAt } : {}) } : { state: 'absent' as const },
       }
     }),
+    find: pub.signer.find.handler(async ({ input, context }) => {
+      const fid = unwrap(await context.reads.ownerOf(input.address))
+      // As registration: a deployment that lists its FIDs signs in only those.
+      const adm = context.admission
+      if (!adm.public && adm.appFid === undefined && !adm.allowed.has(fid)) {
+        throw new ORPCError('UNAUTHORIZED', { message: 'This deployment does not accept this FID', data: { reason: 'keyNotAccepted' } })
+      }
+      return { fid }
+    }),
     list: withSession.signer.list.handler(async ({ context }) => ({ signers: unwrap(await context.reads.account(context.session.fid)).keys })),
   },
   notifications: {

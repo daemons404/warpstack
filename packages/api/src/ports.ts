@@ -52,6 +52,8 @@ export interface Snapchain {
   reactionsByFid(fid: Fid, kind: 'like' | 'recast', page: PageRequest): UpstreamResult<MessagePage>
   /** Keys and gasless nonces; `requesterFids` adds their app nonces. */
   signers(fid: Fid, requesterFids: readonly Fid[]): UpstreamResult<Signers>
+  /** The FID the node's IdRegistry events give `address` (lowercase hex): its latest register or transfer to it, which may since have moved on. `null` for none. */
+  fidOf(address: string): UpstreamResult<Fid | null>
   /** The FID's current custody address, lowercase hex; `null` when the FID doesn't exist. */
   custodyOf(fid: Fid): UpstreamResult<string | null>
   /** Submits an encoded `Message` and returns its hash as the node reports it. */

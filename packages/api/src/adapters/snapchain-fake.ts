@@ -11,6 +11,8 @@ export class FakeSnapchain implements Snapchain {
   readonly eventsByShard = new Map<ShardIndex, HubEvent[]>()
   readonly signersByFid = new Map<number, Signers>()
   readonly custody = new Map<number, string>()
+  /** What the node's IdRegistry events give each address: its last register or transfer, which may have moved on since. */
+  readonly registeredTo = new Map<string, number>()
   /** Every submitted message, in order; `reject` makes the next submissions fail with that reason. */
   readonly submitted: Uint8Array[] = []
   reject: string | null = null
@@ -95,6 +97,12 @@ export class FakeSnapchain implements Snapchain {
   async custodyOf(fid: Fid) {
     if (this.down) return err({ kind: 'unavailable' as const, detail: 'down' })
     return ok(this.custody.get(fid) ?? null)
+  }
+
+  /** As the node answers: the last FID registered or transferred to the address, even if it has moved on since. */
+  async fidOf(address: string) {
+    if (this.down) return err({ kind: 'unavailable' as const, detail: 'down' })
+    return ok((this.registeredTo.get(address) ?? null) as Fid | null)
   }
 
   async submitMessage(bytes: Uint8Array) {

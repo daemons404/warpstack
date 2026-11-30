@@ -1,8 +1,9 @@
 //! Warpstack's native vault core (sealed). The Swift layer calls these functions through
 //! uniffi; JavaScript never does. Inputs are typed fields and byte buffers, outputs are
 //! signatures: no function takes a hash to sign. The only key material any function returns
-//! is the app key's public key, and once, at sign-in, the checked phrase for the platform
-//! layer to hold behind Face ID (`hold_phrase`).
+//! is public: the app key's public key and, at sign-in, the addresses of the typed phrase's
+//! accounts (`custody_addresses`). The one exception is the checked phrase, returned once at
+//! sign-in for the platform layer to hold behind Face ID (`hold_phrase`).
 
 mod app_key;
 mod custody;
@@ -154,6 +155,18 @@ impl CustodyOp {
             deadline: *deadline,
         })
     }
+}
+
+/// The addresses of the first ten accounts (m/44'/60'/0'/0/0..9) of the phrase typed into the
+/// sheet, in index order, 20 bytes each: sign-in looks them up to learn which FID the phrase
+/// owns, so nobody types an FID. Only addresses come out; the phrase stays in the buffer.
+#[uniffi::export]
+pub fn custody_addresses(phrase: Arc<PhraseBuffer>) -> Result<Vec<Vec<u8>>, VaultError> {
+    let typed = phrase.phrase();
+    Ok(custody::addresses(&typed)?
+        .iter()
+        .map(|a| a.to_vec())
+        .collect())
 }
 
 /// Checks the phrase typed into the sheet and finds which of its accounts is `custody`, for the

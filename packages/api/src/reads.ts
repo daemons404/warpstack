@@ -555,6 +555,19 @@ export class Reads {
     })
   }
 
+  /**
+   * The FID whose custody address `address` is now: the node's IdRegistry event for it, checked
+   * against that FID's current custody, so an address that has since moved its FID owns none.
+   */
+  async ownerOf(address: string): R<Fid> {
+    const f = await this.snapchain.fidOf(address)
+    if (!f.ok) return upstream(f.error)
+    if (!f.value) return err({ kind: 'not_found' })
+    const c = await this.snapchain.custodyOf(f.value)
+    if (!c.ok) return upstream(c.error)
+    return c.value?.toLowerCase() === address.toLowerCase() ? ok(f.value) : err({ kind: 'not_found' })
+  }
+
   /** The accounts a FID follows: cached for a few minutes, read from the node past that, bounded. */
   private async followingOf(fid: Fid): Promise<Result<{ fids: number[]; complete: boolean }, ReadError>> {
     const now = this.clock.now()

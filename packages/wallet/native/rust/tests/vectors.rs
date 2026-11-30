@@ -6,8 +6,8 @@ use serde_json::Value;
 use std::sync::Arc;
 
 use warpstack_vault::{
-    app_key_public_key, app_key_sign, app_key_sign_session, approve_custody, hold_phrase,
-    CustodyApproval, CustodyOp, PhraseBuffer, SignPurpose,
+    app_key_public_key, app_key_sign, app_key_sign_session, approve_custody, custody_addresses,
+    hold_phrase, CustodyApproval, CustodyOp, PhraseBuffer, SignPurpose,
 };
 
 fn hex(s: &Value) -> Vec<u8> {
@@ -38,6 +38,10 @@ fn custody_signatures_match_typescript() {
         u64::from(held.account_index),
         a["accountIndex"].as_u64().unwrap()
     );
+    // Sign-in finds the FID from these: the custody address viem derives sits at that index.
+    let listed = custody_addresses(phrase.clone()).unwrap();
+    assert_eq!(listed.len(), 10);
+    assert_eq!(listed[held.account_index as usize], hex(&a["custody"]));
     let op = CustodyOp::AddAppKey {
         fid: a["fid"].as_u64().unwrap(),
         key: hex(&v["appKey"]),

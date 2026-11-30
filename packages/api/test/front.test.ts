@@ -53,6 +53,8 @@ describe('the route table', () => {
   it('names the routes that run before a session, and nothing else', () => {
     expect([...PRE_SESSION_PATHS].every(p => routeOf(p === '/api/meta' ? 'GET' : 'POST', p) || routeOf('GET', p))).toBe(true)
     expect(PRE_SESSION_PATHS.has('/api/meta')).toBe(true)
+    // Sign-in finds the FID before any key or session exists.
+    expect(PRE_SESSION_PATHS.has('/api/signers/find')).toBe(true)
     expect(PRE_SESSION_PATHS.has('/api/channels')).toBe(false)
   })
 })

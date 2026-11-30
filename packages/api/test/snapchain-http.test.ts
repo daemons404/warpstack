@@ -86,4 +86,19 @@ describe('M1.5 node calls', () => {
     expect(s.ok && s.value.keys.map(k => [k.source, k.scopes, k.addedAt])).toEqual([['onchain', [], 1699396749], ['gasless', [1], 150_000_000 + 1_609_459_200]])
     expect(await node.custodyOf(1234 as never)).toEqual({ ok: true, value: '0xe90026c9fc8b5fee2401c371acd14e3a24aedb3c' })
   })
+
+  it('reads the FID an address was given, as recorded from the public node, and none for a miss or another address', async () => {
+    const hit = { type: 'EVENT_TYPE_ID_REGISTER', chainId: 10, blockNumber: 135833392, logIndex: 2, fid: 1725, idRegisterEventBody: { to: '0xe90026c9fc8b5fee2401c371acd14e3a24aedb3c', eventType: 'Transfer', from: '0xa8509291bbac87ac4f14be0606efcaea2665b5e4', recoveryAddress: '0x' }, tier_purchase_event_body: null, txIndex: 1, version: 0 }
+    const miss = { error: 'Failed to get id registry event', error_detail: 'status: NotFound, message: "no id-registry event for address", details: [], metadata: MetadataMap { headers: {} }' }
+    const node = new HttpSnapchain({ url: 'https://node.test' }, async u => {
+      const url = new URL(String(u))
+      expect(url.pathname).toBe('/v1/onChainIdRegistryEventByAddress')
+      return url.searchParams.get('address') === '0xe90026c9fc8b5fee2401c371acd14e3a24aedb3c' ? new Response(JSON.stringify(hit)) : new Response(JSON.stringify(miss), { status: 400 })
+    })
+    expect(await node.fidOf('0xe90026c9fc8b5fee2401c371acd14e3a24aedb3c')).toEqual({ ok: true, value: 1725 })
+    expect(await node.fidOf(`0x${'01'.repeat(20)}`)).toEqual({ ok: true, value: null })
+    // An event that sent the FID somewhere else names nothing for this address.
+    const elsewhere = new HttpSnapchain({ url: 'https://node.test' }, async () => new Response(JSON.stringify({ ...hit, idRegisterEventBody: { ...hit.idRegisterEventBody, to: `0x${'02'.repeat(20)}` } })))
+    expect(await elsewhere.fidOf('0xe90026c9fc8b5fee2401c371acd14e3a24aedb3c')).toEqual({ ok: true, value: null })
+  })
 })

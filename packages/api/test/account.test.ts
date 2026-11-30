@@ -158,3 +158,18 @@ describe('writes', () => {
   })
 
 })
+
+describe('finding the FID a phrase owns', () => {
+  it('answers with the FID an address is custody of now, and none once the FID has moved on', async () => {
+    const { snap, reads } = await setup()
+    const mine = `0x${'aa'.repeat(20)}`
+    const old = `0x${'bb'.repeat(20)}`
+    snap.custody.set(ME, mine)
+    snap.registeredTo.set(mine, ME)
+    // The node still gives the old address its FID after a transfer.
+    snap.registeredTo.set(old, ME)
+    expect(await reads.ownerOf(mine)).toEqual({ ok: true, value: ME })
+    expect(await reads.ownerOf(old)).toEqual({ ok: false, error: { kind: 'not_found' } })
+    expect(await reads.ownerOf(`0x${'cc'.repeat(20)}`)).toEqual({ ok: false, error: { kind: 'not_found' } })
+  })
+})

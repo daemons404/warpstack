@@ -104,6 +104,12 @@ export const OnChainEventsResponse = z.object({
   })).default([]),
 })
 
+/** `/v1/onChainIdRegistryEventByAddress`: the latest IdRegistry event that sent a FID to the address. */
+export const IdRegistryEventResponse = z.object({
+  fid: z.number().int().min(1),
+  idRegisterEventBody: z.object({ to: Hex, eventType: z.string() }).nullish(),
+})
+
 /** A submitted message as the node echoes it. */
 export const SubmitResponse = z.object({ hash: Hex })
 

@@ -12,6 +12,8 @@ import type { Api } from './api.ts'
 
 const PHRASE = 'test test test test test test test test test test test junk'
 const CUSTODY = mnemonicToAccount(PHRASE).address.toLowerCase()
+/** The phrase's first ten accounts, as viem derives them. */
+const ACCOUNTS = Array.from({ length: 10 }, (_, i) => mnemonicToAccount(PHRASE, { addressIndex: i }).address.toLowerCase())
 const NOW = 1_793_000_000
 const FID = 1234
 const ORIGIN = 'https://warpstack.test'
@@ -43,8 +45,26 @@ const fakeServer = (o: { merge?: boolean } = {}) => {
   let userNonce = 4
   let appNonce = 0
   const unauthorized = (reason: string) => Object.assign(new Error(reason), { code: 'UNAUTHORIZED', data: { reason } })
+  /** Which FID each address owns now, as `signer.find` answers; every lookup is recorded. */
+  const owners = new Map<string, number>([[CUSTODY, FID]])
+  /** Addresses that own a FID this deployment doesn't sign in. */
+  const refused = new Set<string>()
+  const finds: string[] = []
+  /** Lookups in flight at once, at most; addresses whose lookup fails as the node being down. */
+  const lookups = { inFlight: 0, most: 0, down: new Set<string>() }
   const api = {
     signer: {
+      find: async ({ address }: { address: string }) => {
+        finds.push(address)
+        lookups.most = Math.max(lookups.most, ++lookups.inFlight)
+        await new Promise(r => setTimeout(r, 1))
+        lookups.inFlight--
+        if (lookups.down.has(address)) throw Object.assign(new Error('down'), { code: 'UPSTREAM_UNAVAILABLE' })
+        if (refused.has(address)) throw unauthorized('keyNotAccepted')
+        const fid = owners.get(address)
+        if (fid === undefined) throw Object.assign(new Error('nf'), { code: 'NOT_FOUND' })
+        return { fid }
+      },
       registration: async ({ fid, key }: { fid: number; key: string }) => {
         if (fid !== FID) throw Object.assign(new Error('nf'), { code: 'NOT_FOUND' })
         const expiresAt = expiries.get(key)
@@ -92,7 +112,7 @@ const fakeServer = (o: { merge?: boolean } = {}) => {
       },
     },
   } as unknown as Api
-  return { api, submitted, keys, sessions, expiries }
+  return { api, submitted, keys, sessions, expiries, owners, refused, finds, lookups }
 }
 
 type Record = { seed: Uint8Array; publicKey: Uint8Array; fid: number | null; pending: PendingSignIn | undefined }
@@ -106,7 +126,7 @@ type Slot = { rec: Record | null; next?: Record | null }
  * come from viem over @farcaster/core's types, an implementation independent of ours.
  * `slot` holds the Keychain items, so two controllers sharing it model a relaunch.
  */
-const fakeNative = (slot: Slot = { rec: null }, o: { cancel?: boolean } = {}) => {
+const fakeNative = (slot: Slot = { rec: null }, o: { cancel?: boolean } = {}, phrase = { waiting: false }) => {
   const custodyAccount = mnemonicToAccount(PHRASE)
   const sheet = () => {
     if (o.cancel) throw Object.assign(new Error('Cancelled.'), { code: 'ERR_CANCELLED' })
@@ -155,6 +175,12 @@ const fakeNative = (slot: Slot = { rec: null }, o: { cancel?: boolean } = {}) =>
       const hash = messageHash(fromHex(data)!)
       return { hash: toHex(hash), signature: toHex(ed25519.sign(hash, r.seed)) }
     },
+    enterPhrase: async () => {
+      sheet()
+      phrase.waiting = true
+      return ACCOUNTS
+    },
+    forgetPhrase: async () => { phrase.waiting = false },
     approveKeyAdd: async () => {
       const r = slot.rec?.fid === null ? slot.rec : renewal()
       const p = r?.pending
@@ -193,9 +219,11 @@ const memorySessions = (box: { s: StoredSession | null } = { s: null }): Session
 const setup = (o: { merge?: boolean; server?: ReturnType<typeof fakeServer>; slot?: Slot; cancel?: boolean; sessions?: SessionStore } = {}) => {
   const server = o.server ?? fakeServer(o)
   const slot = o.slot ?? { rec: null }
-  const store = new NativeAppKeyStore(fakeNative(slot, o))
+  /** Whether a phrase typed for a sign-in still waits in the vault. */
+  const phrase = { waiting: false }
+  const store = new NativeAppKeyStore(fakeNative(slot, o, phrase))
   const account = new AccountController({ api: server.api, keys: store, vault: store, origin: ORIGIN, sessions: o.sessions ?? null, now: () => NOW, sleep: async () => {} })
-  return { server, store, account, slot }
+  return { server, store, account, slot, phrase }
 }
 
 const signIn = async (account: AccountController) => {
@@ -233,6 +261,98 @@ describe('sign-in through the phone\'s vault', () => {
     expect(a).toBe(b)
     server.keys.clear()
     expect(await account.renewSession()).toBeNull()
+  })
+
+  it('finds the FID from the phrase, asking only about account 0 when it owns one, then signs in', async () => {
+    const { server, account, phrase } = setup()
+    await account.load()
+    let slow = 0
+    expect(await account.findAccounts(() => slow++)).toEqual({ ok: true, value: [FID] })
+    expect(server.finds).toEqual([ACCOUNTS[0]])
+    expect(slow).toBe(0)
+    expect(phrase.waiting).toBe(true)
+    expect((await account.startSignIn(FID)).ok).toBe(true)
+    expect(await account.approveSignIn()).toEqual({ ok: true, value: undefined })
+    expect(account.current).toMatchObject({ kind: 'signedIn', fid: FID })
+  })
+
+  it('looks up the other nine accounts only when account 0 owns none, and returns every FID found in account order', async () => {
+    const server = fakeServer()
+    server.owners.clear()
+    server.owners.set(ACCOUNTS[7]!, 88)
+    server.owners.set(ACCOUNTS[3]!, 77)
+    const { account } = setup({ server })
+    await account.load()
+    let slow = 0
+    expect(await account.findAccounts(() => slow++)).toEqual({ ok: true, value: [77, 88] })
+    expect(slow).toBe(1)
+    expect(server.finds[0]).toBe(ACCOUNTS[0])
+    expect([...server.finds].sort()).toEqual([...ACCOUNTS].sort())
+    // The node queues more than a few slow lookups, so no more than four wait on it at once.
+    expect(server.lookups.most).toBe(4)
+  })
+
+  it('keeps the accounts it found when another lookup fails, and reports the failure only when it found none', async () => {
+    const server = fakeServer()
+    server.owners.clear()
+    server.owners.set(ACCOUNTS[5]!, 55)
+    server.lookups.down.add(ACCOUNTS[2]!)
+    const { account } = setup({ server })
+    await account.load()
+    expect(await account.findAccounts()).toEqual({ ok: true, value: [55] })
+    server.owners.clear()
+    const none = setup({ server })
+    await none.account.load()
+    // Not "no account uses this phrase": one address couldn't be checked.
+    expect(await none.account.findAccounts()).toMatchObject({ ok: false, error: { kind: 'network' } })
+    expect(none.phrase.waiting).toBe(false)
+  })
+
+  it('passes over an account this deployment refuses, and says so only when no other account is accepted', async () => {
+    const server = fakeServer()
+    server.owners.clear()
+    server.refused.add(ACCOUNTS[0]!)
+    server.owners.set(ACCOUNTS[3]!, 77)
+    const { account } = setup({ server })
+    await account.load()
+    expect(await account.findAccounts()).toEqual({ ok: true, value: [77] })
+    server.owners.clear()
+    const only = setup({ server })
+    await only.account.load()
+    const r = await only.account.findAccounts()
+    expect(r).toMatchObject({ ok: false, error: { kind: 'invalid' } })
+    expect(!r.ok && r.error.message).toMatch(/doesn't accept your account/)
+    expect(only.phrase.waiting).toBe(false)
+  })
+
+  it('wipes the waiting phrase when no account matches, the lookup fails, or the sign-in stops', async () => {
+    const server = fakeServer()
+    server.owners.clear()
+    const none = setup({ server })
+    await none.account.load()
+    expect(await none.account.findAccounts()).toMatchObject({ ok: false, error: { kind: 'notFound' } })
+    expect(none.phrase.waiting).toBe(false)
+
+    const down = fakeServer()
+    down.api.signer.find = (async () => { throw Object.assign(new Error('down'), { code: 'UPSTREAM_UNAVAILABLE' }) }) as never
+    const failed = setup({ server: down })
+    await failed.account.load()
+    expect((await failed.account.findAccounts()).ok).toBe(false)
+    expect(failed.phrase.waiting).toBe(false)
+
+    const stopped = setup()
+    await stopped.account.load()
+    expect((await stopped.account.findAccounts()).ok).toBe(true)
+    await stopped.account.cancelSignIn()
+    expect(stopped.phrase.waiting).toBe(false)
+    expect(stopped.account.current.kind).toBe('signedOut')
+  })
+
+  it('looks nothing up when the person cancels the phrase sheet', async () => {
+    const { server, account } = setup({ cancel: true })
+    await account.load()
+    expect(await account.findAccounts()).toMatchObject({ ok: false, error: { kind: 'cancelled' } })
+    expect(server.finds).toEqual([])
   })
 
   it('stays waiting, with nothing submitted, when the person cancels the sheet', async () => {

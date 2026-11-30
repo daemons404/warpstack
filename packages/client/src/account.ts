@@ -51,6 +51,9 @@ export interface AppKeys {
  * It approves only the key store's own pending key. `null` means the person cancelled.
  */
 export interface DeviceVault {
+  /** The phrase typed into the vault's sheet, as its first ten accounts' addresses; it waits there for the sign-in's approval. `null` means the person cancelled. */
+  enterPhrase(): Promise<Result<Uint8Array[] | null, string>>
+  forgetPhrase(): Promise<void>
   approveKeyAdd(): Promise<Result<{ custodySignature: Uint8Array; metadata: Uint8Array } | null, string>>
   approveKeyRemove(r: { key: Uint8Array; custody: Uint8Array; nonce: number; deadline: number }): Promise<Result<{ signature: Uint8Array } | null, string>>
 }
@@ -91,6 +94,13 @@ const UNCONFIRMED_WRITE = warpError('unconfirmed', 'Sent, but the network hasn\'
 const PHRASE_WARNING = warpError('phrase', 'That looks like a recovery phrase. It was not sent or saved. Never paste your phrase into an app\'s text box: it belongs only in the vault\'s own secure screen.')
 
 const REQUEST_SECONDS = 15 * 60
+
+/**
+ * Address lookups sent at once while finding a phrase's account. The public node works on
+ * about four misses at a time and queues the rest, so more only wait there, against the
+ * Worker's timeout.
+ */
+const FIND_CONCURRENCY = 4
 const CONFIRM_TRIES = 12
 const CONFIRM_DELAY_MS = 1_500
 /**
@@ -343,11 +353,61 @@ export class AccountController {
     return r
   }
 
-  /** Makes a new app key for the vault to approve. */
+  /**
+   * Starts a sign-in with the recovery phrase: the vault's sheet takes it and gives back its
+   * accounts' addresses, and the deployment says which FID each one owns. Account 0, where the
+   * Farcaster app keeps custody, is looked up alone first; only if it owns none are the other
+   * nine looked up, which can take the node half a minute (`onSlow` says so). Returns the FIDs
+   * found, at least one; the phrase waits in the vault for `startSignIn` with one of them.
+   */
+  async findAccounts(onSlow?: () => void): Promise<Result<number[], WarpError>> {
+    if (this.state.kind === 'signedIn') return err(invalid('Sign out first.'))
+    const vault = this.o.vault
+    if (!this.o.keys || !vault) return err(invalid('Sign in with the Warpstack phone app.'))
+    const entered = await vault.enterPhrase()
+    if (!entered.ok) return err(invalid(entered.error))
+    if (!entered.value) return err(CANCELLED)
+    /** The FID the address owns; `null` for none; `refused` for one this deployment doesn't sign in. */
+    const owner = async (address: Uint8Array): Promise<number | null | 'refused'> => {
+      try {
+        return (await this.o.api.signer.find({ address: toHex(address) })).fid
+      } catch (e) {
+        if (codeOf(e) === 'NOT_FOUND') return null
+        if (codeOf(e) === 'UNAUTHORIZED') return 'refused'
+        throw e
+      }
+    }
+    /** The lookup, or the failure that stopped it. */
+    const look = (address: Uint8Array) => owner(address).then(f => ({ f }), (e: unknown) => ({ e }))
+    const [first, ...rest] = entered.value
+    const results = [await look(first!)]
+    const firstFid = 'f' in results[0]! ? results[0].f : null
+    if (typeof firstFid === 'number') return ok([firstFid])
+    onSlow?.()
+    // In account order, a few at a time.
+    for (let i = 0; i < rest.length; i += FIND_CONCURRENCY) {
+      results.push(...await Promise.all(rest.slice(i, i + FIND_CONCURRENCY).map(look)))
+    }
+    const found = results.map(r => ('f' in r ? r.f : null))
+    const fids = found.filter((f): f is number => typeof f === 'number')
+    // Every account found is one the phrase holds; one that couldn't be checked matters only when none was found.
+    if (fids.length) return ok(fids)
+    await vault.forgetPhrase()
+    const failed = results.find((r): r is { e: unknown } => 'e' in r)
+    if (failed) return err(failure(failed.e))
+    return err(found.includes('refused')
+      ? invalid('This deployment doesn\'t accept your account. Ask whoever runs it to add your FID.')
+      : warpError('notFound', 'No Farcaster account uses this recovery phrase. Check that it\'s the phrase for your account.'))
+  }
+
+  /** Makes a new app key for the vault to approve. A phrase waiting from `findAccounts` is wiped if that fails. */
   async startSignIn(fid: number): Promise<Result<void, WarpError>> {
     if (this.state.kind === 'signedIn') return err(invalid('Sign out first.'))
     const made = await this.makeKey(fid)
-    if (!made.ok) return made
+    if (!made.ok) {
+      await this.o.vault?.forgetPhrase()
+      return made
+    }
     this.set(this.linking(made.value))
     return ok(undefined)
   }
@@ -373,8 +433,9 @@ export class AccountController {
     return ok(this.pending)
   }
 
-  /** Abandons a sign-in. During a renewal it drops only the replacement: the account stays signed in. */
+  /** Abandons a sign-in, and any phrase waiting for it. During a renewal it drops only the replacement: the account stays signed in. */
   async cancelSignIn(): Promise<void> {
+    await this.o.vault?.forgetPhrase()
     if (this.pending) await this.o.keys?.clear(this.pending.key).catch(() => {})
     this.pending = null
     if (this.state.kind !== 'signedIn') this.set({ kind: 'signedOut' })

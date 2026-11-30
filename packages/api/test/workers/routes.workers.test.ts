@@ -64,7 +64,7 @@ describe('the Worker, end to end', () => {
 
   it('reports capabilities with this deployment\'s origin', async () => {
     const body = await (await get('/api/meta')).json() as { contract: string; status: string; origins: { api: string } }
-    expect(body).toMatchObject({ contract: '0.3.0', status: 'ok', origins: { api: 'https://reader.test' } })
+    expect(body).toMatchObject({ contract: '0.4.0', status: 'ok', origins: { api: 'https://reader.test' } })
   })
 
   it('serves a deleted cast as a tombstone', async () => {

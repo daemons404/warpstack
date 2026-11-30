@@ -8,7 +8,8 @@ import {
 // `WarpstackVault` native module, which this wraps. JavaScript encodes each message; native
 // code decodes it again, checks it against the purpose and the FID it stored, and signs the
 // exact bytes. The vault's approvals come from a native sheet: the phrase is typed there once,
-// then held on the phone behind Face ID or Touch ID. Nothing here ever sees it.
+// at sign-in, then held on the phone behind Face ID or Touch ID. Nothing here ever sees it:
+// sign-in gets only the addresses of its accounts, to find the FID.
 
 export type PendingSignIn = { fid: number; nonce: number; /** Farcaster time. */ deadline: number; custody: string }
 
@@ -21,6 +22,10 @@ export interface WarpstackVaultModule {
   clear(publicKey: string): Promise<void>
   sign(publicKey: string, purpose: 'posting' | 'ownKeyAdd' | 'selfRemove' | 'custodyRemove', data: string): Promise<{ hash: string; signature: string }>
   signSession(publicKey: string, origin: string, nonce: string): Promise<string>
+  /** The sign-in sheet: the addresses of the typed phrase's first ten accounts, in order. The phrase waits in the vault for this sign-in's `approveKeyAdd`. */
+  enterPhrase(): Promise<string[]>
+  /** Wipes a phrase waiting from `enterPhrase`. */
+  forgetPhrase(): Promise<void>
   approveKeyAdd(): Promise<{ custodySignature: string; metadata: string; scopes: number[]; ttl: number }>
   approveKeyRemove(key: string, custody: string, nonce: number, deadline: number): Promise<{ signature: string }>
 }
@@ -111,6 +116,29 @@ export class NativeAppKeyStore {
     } catch (e) {
       return err(messageOf(e))
     }
+  }
+
+  /**
+   * Starts a sign-in: the person types the phrase into the vault's sheet, and this gets the
+   * addresses of its first ten accounts, in order, to look up which FID it owns. The phrase
+   * waits in the vault for the sign-in's approval. `null` if the person cancelled.
+   */
+  async enterPhrase(): Promise<Result<Uint8Array[] | null, string>> {
+    try {
+      const addresses = (await this.native.enterPhrase()).map(a => fromHex(a, 20))
+      if (addresses.length !== 10 || addresses.some(a => !a)) {
+        await this.forgetPhrase()
+        return err('The vault returned bad addresses.')
+      }
+      return ok(addresses as Uint8Array[])
+    } catch (e) {
+      return cancelled(e) ? ok(null) : err(messageOf(e))
+    }
+  }
+
+  /** Wipes the phrase waiting from `enterPhrase`: no account matched, or the sign-in stopped. */
+  async forgetPhrase(): Promise<void> {
+    await this.native.forgetPhrase().catch(() => {})
   }
 
   /** The vault's approval of the pending key, from the native sheet. `null` if the person cancelled. */

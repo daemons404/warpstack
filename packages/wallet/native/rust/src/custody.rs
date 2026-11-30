@@ -90,27 +90,43 @@ pub struct Held {
     pub index: u32,
 }
 
-/// Checks a typed phrase (every word on the list, and the checksum) and finds which of its
-/// first ten accounts is `custody`. This is the only place the accounts are searched.
-pub fn hold(phrase: &[u8], custody: Address) -> Result<Held, VaultError> {
+/// The phrase normalized, if every word is on the list and the checksum holds.
+fn checked(phrase: &[u8]) -> Result<Zeroizing<String>, VaultError> {
     let words = normalize(phrase)?;
     if !phrase_is_valid(words.as_bytes()) {
         return Err(VaultError::InvalidPhrase);
     }
+    Ok(words)
+}
+
+/// The addresses of a typed phrase's first ten accounts, in index order. This is the only
+/// place the accounts are searched: sign-in looks these up to find the FID, and `hold` finds
+/// the custody address among them.
+pub fn addresses(phrase: &[u8]) -> Result<Vec<Address>, VaultError> {
+    let words = checked(phrase)?;
     let parent = parent_key(words.as_bytes())?;
-    for index in 0..ACCOUNTS_SEARCHED {
-        let signer = parent
-            .child(index)
-            .map_err(|_| refused("key derivation failed"))?
-            .signer();
-        if signer.address() == custody {
-            return Ok(Held {
-                phrase: Zeroizing::new(words.as_bytes().to_vec()),
-                index,
-            });
-        }
-    }
-    Err(VaultError::NoMatchingAccount)
+    (0..ACCOUNTS_SEARCHED)
+        .map(|index| {
+            Ok(parent
+                .child(index)
+                .map_err(|_| refused("key derivation failed"))?
+                .signer()
+                .address())
+        })
+        .collect()
+}
+
+/// Checks a typed phrase and finds which of its first ten accounts is `custody`.
+pub fn hold(phrase: &[u8], custody: Address) -> Result<Held, VaultError> {
+    let words = checked(phrase)?;
+    let index = addresses(words.as_bytes())?
+        .iter()
+        .position(|a| *a == custody)
+        .ok_or(VaultError::NoMatchingAccount)?;
+    Ok(Held {
+        phrase: Zeroizing::new(words.as_bytes().to_vec()),
+        index: index as u32,
+    })
 }
 
 /// Runs `f` with the account at `index`, only if its address is `custody`. A held phrase
@@ -262,6 +278,25 @@ mod tests {
         assert!(matches!(
             hold(DEV, Address::repeat_byte(1)),
             Err(VaultError::NoMatchingAccount)
+        ));
+    }
+
+    #[test]
+    fn lists_the_first_ten_accounts_in_index_order() {
+        let a = addresses(DEV).unwrap();
+        assert_eq!(a.len(), ACCOUNTS_SEARCHED as usize);
+        assert_eq!(a[0], ACCOUNT_0);
+        assert_eq!(a[3], ACCOUNT_3);
+        // Ten different accounts, and the same ten from a messy copy of the phrase.
+        assert!(a.iter().enumerate().all(|(i, x)| !a[..i].contains(x)));
+        assert_eq!(
+            addresses(b" TEST test test test test test test test test test test junk\n").unwrap(),
+            a
+        );
+        // An invalid phrase has no accounts, not some accounts.
+        assert!(matches!(
+            addresses(b"test test test test test test test test test test test test"),
+            Err(VaultError::InvalidPhrase)
         ));
     }
 

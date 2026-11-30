@@ -1,7 +1,7 @@
 import { pickPhoto, routes } from '@warpstack/app-core'
 import type { Draft, Revocation, WarpError } from '@warpstack/client'
 import {
-  useAccount, useAccountKeys, useCast, useChannel, useComposer, useFollow, useHomeFeed, useLookupFid, useMarkNotificationsSeen, useMediaOrigin, useNotifications, useUploadPhoto,
+  useAccount, useAccountKeys, useCast, useChannel, useComposer, useFollow, useHomeFeed, useMarkNotificationsSeen, useMediaOrigin, useNotifications, useUploadPhoto,
   useProfileEditor, useUser, type ListState,
 } from '@warpstack/client/react'
 import type { AppKey, Cast, Notification } from '@warpstack/contract'
@@ -74,8 +74,6 @@ const Field = (p: {
   )
 }
 
-const PHRASE_CLEARED = 'That looks like a recovery phrase. It was cleared and not sent or saved. Never type your phrase into an app\'s text box: it goes only into the vault\'s own secure screen.'
-
 /** The phone's vault: one button that opens its native sheet. */
 const DeviceApproval = ({ label, what, onApprove }: { label: string; what: string; onApprove: () => Promise<WarpError | null> }) => {
   const c = useColors()
@@ -111,10 +109,11 @@ const Page = ({ children }: { children: ReactNode }) => {
 export const SignInScreen = () => {
   const router = useRouter()
   const account = useAccount()
-  const lookup = useLookupFid()
-  const [who, setWho] = useState('')
-  const [busy, setBusy] = useState(false)
+  /** What the sign-in is doing, while it runs. */
+  const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** The FIDs the phrase owns, when it owns more than one. */
+  const [choices, setChoices] = useState<number[] | null>(null)
 
   useEffect(() => {
     if (account.kind === 'signedIn') router.replace(routes.home())
@@ -147,41 +146,56 @@ export const SignInScreen = () => {
     )
   }
 
-  const submit = async () => {
-    if (busy || !who.trim()) return
-    setBusy(true)
-    setError(null)
-    const found = await lookup.run(who)
-    if (!found.ok) {
-      if (found.error.kind === 'phrase') setWho('')
-      setError(found.error.kind === 'phrase' ? PHRASE_CLEARED : found.error.message)
-    } else {
-      const r = await account.controller.startSignIn(found.value)
-      if (!r.ok) setError(r.error.message)
-      else {
-        // Straight to the vault's sheet.
-        const a = await account.controller.approveSignIn()
-        if (!a.ok && a.error.kind !== 'cancelled') setError(a.error.message)
-      }
+  /** Makes this phone's key for `fid` and goes straight to the vault's sheet, which signs with the phrase just typed. */
+  const signInAs = async (fid: number) => {
+    setChoices(null)
+    setBusy('Getting your account…')
+    const r = await account.controller.startSignIn(fid)
+    if (!r.ok) setError(r.error.message)
+    else {
+      const a = await account.controller.approveSignIn()
+      if (!a.ok && a.error.kind !== 'cancelled') setError(a.error.message)
     }
-    setBusy(false)
+    setBusy(null)
+  }
+
+  const start = async () => {
+    if (busy) return
+    setError(null)
+    setBusy('Finding your account…')
+    const found = await account.controller.findAccounts(() => setBusy('Still looking: checking the phrase\'s other accounts can take up to a minute.'))
+    if (!found.ok) {
+      setBusy(null)
+      if (found.error.kind !== 'cancelled') setError(found.error.message)
+    } else if (found.value.length === 1) {
+      await signInAs(found.value[0]!)
+    } else {
+      setBusy(null)
+      setChoices(found.value)
+    }
   }
 
   return (
     <Page>
       <Section title="Sign in">
         {account.kind === 'signedOut' && account.notice && <Body tone="danger">{account.notice}</Body>}
-        <Body>Sign in with your Farcaster account. This phone makes its own key, and your recovery phrase approves it in the vault's secure screen. The rest of the app never sees the phrase.</Body>
-        <Field label="Username or FID" value={who} placeholder="alice or 1234" autoFocus maxLength={64}
-          textContentType="username" returnKeyType="go" onSubmitEditing={() => void submit()}
-          onChangeText={t => {
-            if (looksLikePhrase(t)) {
-              setWho('')
-              setError(PHRASE_CLEARED)
-            } else setWho(t)
-          }} />
-        {error && <Body tone="danger">{error}</Body>}
-        <Button label={busy ? 'Looking up…' : 'Continue'} tone="primary" block disabled={busy || !who.trim()} onPress={() => void submit()} />
+        {choices ? (
+          <>
+            <Body>This recovery phrase holds more than one account. Which one do you want to sign in as?</Body>
+            {choices.map(fid => <Button key={fid} label={`FID ${fid}`} block onPress={() => void signInAs(fid)} />)}
+            <Button label="Start over" block onPress={() => {
+              setChoices(null)
+              void account.controller.cancelSignIn()
+            }} />
+          </>
+        ) : (
+          <>
+            <Body>Sign in with your Farcaster account. The vault's secure screen asks for your recovery phrase and finds your account from it; the rest of this app never sees the phrase. This phone then makes its own key, and you approve it there.</Body>
+            {busy && <Body tone="muted">{busy}</Body>}
+            {error && <Body tone="danger">{error}</Body>}
+            <Button label={busy ? 'Working…' : 'Sign in with recovery phrase'} tone="primary" block disabled={!!busy} onPress={() => void start()} />
+          </>
+        )}
       </Section>
       <Section title="What the key can do">
         <Body tone="muted">Post and delete casts, like and recast, follow and unfollow, and edit your profile, for 30 days after it was last used. It can't add or remove keys, move your account, change your recovery address or touch funds. Sign out or revoke it at any time in Settings.</Body>
